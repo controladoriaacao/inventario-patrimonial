@@ -1,0 +1,19 @@
+{
+  "name": "Inventário Patrimonial",
+  "short_name": "Inventário",
+  "description": "Leitor de plaquetas patrimoniais com câmera ao vivo, modo offline e sincronização com Google Planilhas.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "theme_color": "#123b35",
+  "background_color": "#f3f6f5",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
