@@ -3,11 +3,10 @@
 // ============================================================================
 // CONFIGURAÇÃO PADRÃO DO ADMINISTRADOR (opcional)
 // Preencha antes de publicar a pasta web/ para que a equipe já abra pronta,
-// ou compartilhe o link com ?api=URL_DO_WEB_APP&pin=PIN_DA_EQUIPE
+// ou compartilhe o link com ?api=URL_DO_WEB_APP
 // ============================================================================
 const DEFAULT_CONFIG = {
-  apiUrl: 'https://script.google.com/macros/s/AKfycbxRjQnf0xtJrRb7UWifTNQhF6S608E2HTfN9boByhkXFm2DOODpWH2un2dKmlCB9HF2/exec',
-  pin: '0000'
+  apiUrl: 'https://script.google.com/macros/s/AKfycbxRjQnf0xtJrRb7UWifTNQhF6S608E2HTfN9boByhkXFm2DOODpWH2un2dKmlCB9HF2/exec'
 };
 
 const CATALOG_HEADERS = ['CODIGO', 'PLAQUETA', 'BEM', 'SETOR', 'LOCALIDADE'];
@@ -367,16 +366,14 @@ function getConnectionConfig() {
     stored = JSON.parse(localStorage.getItem(CONN_KEY) || '{}') || {};
   } catch {}
   return {
-    apiUrl: String(stored.apiUrl ?? DEFAULT_CONFIG.apiUrl ?? '').trim(),
-    pin: String(stored.pin ?? DEFAULT_CONFIG.pin ?? '').trim()
+    apiUrl: String(stored.apiUrl || '').trim() || String(DEFAULT_CONFIG.apiUrl || '').trim()
   };
 }
 
-function saveConnectionConfig(apiUrl, pin) {
+function saveConnectionConfig(apiUrl) {
   try {
     localStorage.setItem(CONN_KEY, JSON.stringify({
-      apiUrl: String(apiUrl || '').trim(),
-      pin: String(pin || '').trim()
+      apiUrl: String(apiUrl || '').trim()
     }));
   } catch {}
 }
@@ -385,10 +382,8 @@ function applyUrlQueryConfig() {
   try {
     const params = new URLSearchParams(location.search);
     const qApi = params.get('api');
-    const qPin = params.get('pin');
-    if (qApi !== null || qPin !== null) {
-      const cur = getConnectionConfig();
-      saveConnectionConfig(qApi !== null ? qApi : cur.apiUrl, qPin !== null ? qPin : cur.pin);
+    if (qApi !== null) {
+      saveConnectionConfig(qApi);
     }
   } catch {}
 }
@@ -410,18 +405,26 @@ function updateConnectionUI(lastMsg = '') {
 }
 
 async function postApi(action, extraPayload = {}) {
-  const { apiUrl, pin } = getConnectionConfig();
+  const { apiUrl } = getConnectionConfig();
   if (!apiUrl) throw new Error('URL do Google Apps Script não configurada.');
-  const res = await fetch(apiUrl, {
-    method: 'POST',
-    redirect: 'follow',
-    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-    body: JSON.stringify({ action, pin, deviceId: DEVICE_ID, ...extraPayload })
-  });
-  if (!res.ok) throw new Error(`Erro HTTP ${res.status}`);
-  const data = await res.json();
-  if (!data) throw new Error('Resposta vazia do servidor.');
-  return data;
+  const payload = JSON.stringify({ action, deviceId: DEVICE_ID, ...extraPayload });
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const res = await fetch(apiUrl, {
+      method: 'POST',
+      redirect: 'follow',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: payload
+    });
+    if (!res.ok) throw new Error(`Erro HTTP ${res.status}`);
+    const data = await res.json();
+    if (!data) throw new Error('Resposta vazia do servidor.');
+    if (data.app === 'inventario-patrimonial') {
+      if (attempt === 0) continue;
+      throw new Error('A requisição foi redirecionada pelo servidor. Tente novamente.');
+    }
+    return data;
+  }
 }
 
 // ============================================================================
@@ -1571,12 +1574,12 @@ const SyncManager = (() => {
   }
 
   async function testConnection() {
-    const { apiUrl, pin } = getConnectionConfig();
+    const { apiUrl } = getConnectionConfig();
     if (!apiUrl) return toast('URL do Web App do Google Apps Script não configurada.');
     updateConnectionUI('Testando conexão com Google Planilhas...');
     try {
       const sep = apiUrl.includes('?') ? '&' : '?';
-      const url = `${apiUrl}${sep}action=ping&pin=${encodeURIComponent(pin)}`;
+      const url = `${apiUrl}${sep}action=ping`;
       const res = await fetch(url, { method: 'GET', redirect: 'follow' });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
@@ -1586,7 +1589,7 @@ const SyncManager = (() => {
       toast('Conexão com Google Planilhas verificada!');
       syncPending(false);
     } catch (err) {
-      const msg = `Erro ao conectar: ${err?.message || 'verifique a URL, o PIN e a implantação como Qualquer pessoa.'}`;
+      const msg = `Erro ao conectar: ${err?.message || 'verifique a URL e a implantação como Qualquer pessoa.'}`;
       updateConnectionUI(msg);
       toast(msg, 5000);
     }
