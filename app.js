@@ -14,6 +14,7 @@ const CATALOG_HEADERS = ['CODIGO', 'PLAQUETA', 'BEM', 'SETOR', 'LOCALIDADE'];
 const SESSION_KEY = 'inventario-patrimonial-v2-session';
 const CONN_KEY = 'inventario-patrimonial-v2-conn';
 const DEVICE_KEY = 'inventario-patrimonial-v2-device';
+const AUTH_KEY = 'inventario-patrimonial-v2-session-auth';
 
 const $ = (id) => document.getElementById(id);
 const uniq = (arr) => [...new Set(arr.filter((x) => String(x ?? '').trim()).map((x) => String(x).trim()))]
@@ -264,7 +265,6 @@ const StorageAdapter = (() => {
     if (!target || target.voided) return false;
 
     if (target.syncStatus !== 'synced') {
-      // Never left this device: mark voided + synced locally so nothing useless is sent
       target.voided = true;
       target.syncStatus = 'synced';
       await put(target);
@@ -295,7 +295,11 @@ const StorageAdapter = (() => {
       originalLocality: target.originalLocality || '',
       notes: `Estorno do registro ${target.eventId}`,
       datetime: dateNow(),
-      deviceId: DEVICE_ID
+      deviceId: DEVICE_ID,
+      sessionCode: target.sessionCode || SessionManager.getCode() || '',
+      latitude: target.latitude ?? '',
+      longitude: target.longitude ?? '',
+      gpsAccuracy: target.gpsAccuracy ?? ''
     };
     await put(estorno);
     return true;
@@ -334,7 +338,11 @@ const StorageAdapter = (() => {
         originalLocality: String(raw.originalLocality || ''),
         notes: String(raw.notes || ''),
         datetime: String(raw.datetime || dateNow()),
-        deviceId: String(raw.deviceId || DEVICE_ID)
+        deviceId: String(raw.deviceId || DEVICE_ID),
+        sessionCode: String(raw.sessionCode || SessionManager.getCode() || ''),
+        latitude: raw.latitude ?? '',
+        longitude: raw.longitude ?? '',
+        gpsAccuracy: raw.gpsAccuracy ?? ''
       };
       seenIds.add(evId);
       seenSigs.add(sig(normalized));
@@ -348,7 +356,7 @@ const StorageAdapter = (() => {
 })();
 
 // ============================================================================
-// Conexão com Google Apps Script & Sincronização em Lote Offline-First
+// Conexão com Google Apps Script & Helper HTTP POST
 // ============================================================================
 function getConnectionConfig() {
   let stored = {};
@@ -401,6 +409,506 @@ function updateConnectionUI(lastMsg = '') {
   else if (!hasApi) $('syncInfo').textContent = 'Configure a URL do Google Apps Script acima para sincronizar com a planilha central.';
 }
 
+async function postApi(action, extraPayload = {}) {
+  const { apiUrl, pin } = getConnectionConfig();
+  if (!apiUrl) throw new Error('URL do Google Apps Script não configurada.');
+  const res = await fetch(apiUrl, {
+    method: 'POST',
+    redirect: 'follow',
+    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+    body: JSON.stringify({ action, pin, deviceId: DEVICE_ID, ...extraPayload })
+  });
+  if (!res.ok) throw new Error(`Erro HTTP ${res.status}`);
+  const data = await res.json();
+  if (!data) throw new Error('Resposta vazia do servidor.');
+  return data;
+}
+
+// ============================================================================
+// Captura Não Bloqueante de GPS (máximo 3s, nunca trava câmera/salvamento)
+// ============================================================================
+const GpsService = (() => {
+  let lastFix = null;
+  let warmPromise = null;
+
+  function setBadge(text, cls = '') {
+    const el = $('gpsBadge');
+    if (!el) return;
+    el.textContent = text;
+    el.className = 'pill' + (cls ? ' ' + cls : '');
+  }
+
+  function formatFix(pos) {
+    const lat = Number(pos.coords.latitude);
+    const lng = Number(pos.coords.longitude);
+    const acc = Math.round(Number(pos.coords.accuracy || 0));
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+    return {
+      latitude: Number(lat.toFixed(6)),
+      longitude: Number(lng.toFixed(6)),
+      gpsAccuracy: acc,
+      ts: Date.now()
+    };
+  }
+
+  function requestPosition(timeoutMs) {
+    if (!navigator.geolocation || typeof navigator.geolocation.getCurrentPosition !== 'function') {
+      setBadge('GPS: indisponível', 'warn');
+      return Promise.resolve(null);
+    }
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(val);
+      };
+      const timer = setTimeout(() => done(null), timeoutMs);
+      try {
+        navigator.geolocation.getCurrentPosition(
+          (pos) => {
+            const fix = formatFix(pos);
+            if (fix) {
+              lastFix = fix;
+              setBadge(`GPS ±${fix.gpsAccuracy}m`, 'ok');
+            }
+            done(fix);
+          },
+          () => {
+            if (!lastFix) setBadge('GPS: sem sinal', 'warn');
+            done(null);
+          },
+          { enableHighAccuracy: true, timeout: timeoutMs, maximumAge: 25000 }
+        );
+      } catch {
+        setBadge('GPS: indisponível', 'warn');
+        done(null);
+      }
+    });
+  }
+
+  function warmUp() {
+    if (lastFix && (Date.now() - lastFix.ts) < 25000) {
+      setBadge(`GPS ±${lastFix.gpsAccuracy}m`, 'ok');
+      return;
+    }
+    if (!warmPromise) {
+      setBadge('GPS: obtendo...');
+      warmPromise = requestPosition(3000).finally(() => { warmPromise = null; });
+    }
+  }
+
+  async function captureQuick(timeoutMs = 3000) {
+    if (lastFix && (Date.now() - lastFix.ts) < 25000) {
+      return { latitude: lastFix.latitude, longitude: lastFix.longitude, gpsAccuracy: lastFix.gpsAccuracy };
+    }
+    const fix = await requestPosition(timeoutMs);
+    if (fix) {
+      return { latitude: fix.latitude, longitude: fix.longitude, gpsAccuracy: fix.gpsAccuracy };
+    }
+    return { latitude: '', longitude: '', gpsAccuracy: '' };
+  }
+
+  return { warmUp, captureQuick };
+})();
+
+// ============================================================================
+// Gestão de Sessão Controlada, Portal de 3 Botões e Painel ("Acompanhar")
+// ============================================================================
+const SessionManager = (() => {
+  let state = loadState();
+  let currentView = 'portal';
+  let checkTimer = null;
+
+  function loadState() {
+    try {
+      const raw = localStorage.getItem(AUTH_KEY);
+      if (!raw) return null;
+      const s = JSON.parse(raw);
+      return s && s.sessionCode ? s : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function saveState(next) {
+    state = next;
+    try {
+      if (!next) localStorage.removeItem(AUTH_KEY);
+      else localStorage.setItem(AUTH_KEY, JSON.stringify(next));
+    } catch {}
+    syncSessionUI();
+  }
+
+  function getCode() {
+    return state?.sessionCode || '';
+  }
+
+  function isManager() {
+    return Boolean(state && state.role === 'manager' && state.managerToken);
+  }
+
+  function openSubPanel(panelId) {
+    ['managerPanel', 'joinPanel', 'watchPanel'].forEach((id) => {
+      const el = $(id);
+      if (id === panelId) el.classList.toggle('hidden');
+      else el.classList.add('hidden');
+    });
+  }
+
+  function syncSessionUI() {
+    const code = getCode();
+    const headerBadge = $('sessionBadge');
+    const activePill = $('activeSessionPill');
+    const endBtn = $('btnCollectorEnd');
+    const dashCollect = $('btnDashToCollect');
+
+    if (code) {
+      headerBadge.textContent = `Sessão: ${code}`;
+      headerBadge.className = 'hbadge ok';
+      headerBadge.classList.remove('hidden');
+      activePill.textContent = `Sessão ativa: ${code}`;
+    } else {
+      headerBadge.classList.add('hidden');
+      activePill.textContent = 'Sessão ativa: —';
+    }
+
+    if (isManager()) {
+      endBtn.classList.remove('hidden');
+      $('managerLoginForm').classList.add('hidden');
+      $('managerActiveBox').classList.remove('hidden');
+      $('mgrSessionCode').textContent = code;
+      $('mgrSessionMeta').textContent = `Gestor: ${state.managerName || state.managerEmail || '—'} · Iniciada em ${state.startedAt || '—'}`;
+    } else {
+      endBtn.classList.add('hidden');
+      $('managerLoginForm').classList.remove('hidden');
+      $('managerActiveBox').classList.add('hidden');
+    }
+
+    if (state && (state.role === 'manager' || state.role === 'participant')) {
+      dashCollect.classList.remove('hidden');
+    } else {
+      dashCollect.classList.add('hidden');
+    }
+  }
+
+  async function updateOfflineRescueBox() {
+    const all = await StorageAdapter.getAll();
+    const pending = all.filter((x) => x.syncStatus === 'pending' && !(x.action === 'REGISTRO' && x.voided));
+    const box = $('offlineRescueBox');
+    if (pending.length > 0 && !state) {
+      $('offlineRescueText').textContent = `Há ${pending.length} registro(s) salvo(s) neste aparelho pendente(s) de envio. Exporte o CSV ou JSON antes de limpar os dados:`;
+      box.classList.remove('hidden');
+    } else {
+      box.classList.add('hidden');
+    }
+  }
+
+  function showView(view) {
+    currentView = view;
+    if (view !== 'collector') stopCamera();
+    $('portalView').classList.toggle('hidden', view !== 'portal');
+    $('collectorView').classList.toggle('hidden', view !== 'collector');
+    $('dashboardView').classList.toggle('hidden', view !== 'dashboard');
+
+    if (view === 'collector') GpsService.warmUp();
+    if (view === 'portal') updateOfflineRescueBox().catch(() => {});
+  }
+
+  function clearNotice() {
+    $('portalNotice').classList.add('hidden');
+    $('portalNotice').textContent = '';
+  }
+
+  function showNotice(msg) {
+    $('portalNotice').textContent = msg;
+    $('portalNotice').classList.remove('hidden');
+  }
+
+  function handleSessionClosed(reasonMsg) {
+    stopCamera();
+    saveState(null);
+    showView('portal');
+    const msg = reasonMsg || 'Esta sessão de inventário foi encerrada pelo gestor.';
+    showNotice(msg);
+    toast(msg, 4800);
+  }
+
+  async function startSession() {
+    clearNotice();
+    const email = $('mgrEmail').value.trim();
+    const password = $('mgrPassword').value;
+    if (!email || !password) return toast('Informe o e-mail e a senha do gestor.');
+    if (!navigator.onLine) return toast('É necessário estar online para autenticar o gestor e abrir a sessão.');
+
+    const btn = $('btnStartSession');
+    btn.disabled = true;
+    btn.textContent = 'Autenticando...';
+    try {
+      const data = await postApi('startSession', { email, password });
+      if (!data.ok) {
+        if (data.code === 'NO_MANAGERS') {
+          alert(data.error);
+        }
+        toast(data.error || 'Não foi possível abrir a sessão.', 4800);
+        return;
+      }
+      $('mgrPassword').value = '';
+      saveState({
+        role: 'manager',
+        sessionCode: data.sessionCode,
+        managerName: data.managerName,
+        managerEmail: data.managerEmail,
+        managerToken: data.managerToken,
+        startedAt: data.startedAt
+      });
+      $('managerPanel').classList.remove('hidden');
+      if (data.alreadyActive) {
+        toast(`Sessão já estava ativa (${data.sessionCode}) e foi vinculada ao seu acesso.`);
+      } else {
+        toast(`Sessão iniciada! Código: ${data.sessionCode}`);
+      }
+    } catch (err) {
+      toast(`Falha ao iniciar sessão: ${err?.message || 'erro de conexão'}`, 4500);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Autenticar e abrir sessão';
+    }
+  }
+
+  async function endSession() {
+    if (!state || !isManager()) return;
+    if (!navigator.onLine) return toast('Conecte-se à internet para encerrar a sessão na planilha.');
+    if (!confirm(`Confirma encerrar a sessão ${state.sessionCode}? Todos os celulares serão bloqueados para novos envios.`)) return;
+
+    const btn = $('btnEndSession');
+    const cBtn = $('btnCollectorEnd');
+    btn.disabled = true;
+    cBtn.disabled = true;
+    try {
+      await SyncManager.syncPending(false);
+      const data = await postApi('endSession', { managerToken: state.managerToken });
+      if (!data.ok) return toast(data.error || 'Não foi possível encerrar a sessão.');
+      saveState(null);
+      showView('portal');
+      toast(`Sessão ${data.sessionCode || ''} encerrada com sucesso.`, 4200);
+    } catch (err) {
+      toast(`Erro ao encerrar sessão: ${err?.message || 'falha de rede'}`);
+    } finally {
+      btn.disabled = false;
+      cBtn.disabled = false;
+    }
+  }
+
+  async function joinSession(rawCode) {
+    clearNotice();
+    const code = String(rawCode || '').trim().toUpperCase();
+    if (code.length < 4) return toast('Digite o código da sessão ativa.');
+    if (!navigator.onLine) return toast('Na primeira entrada é necessário ter internet para validar o código da sessão.');
+
+    const btn = $('btnJoinSession');
+    btn.disabled = true;
+    btn.textContent = 'Validando...';
+    try {
+      const data = await postApi('validateSession', { sessionCode: code });
+      if (!data.ok || !data.active) {
+        toast(data.error || 'Código de sessão inválido ou sessão encerrada.', 4500);
+        return;
+      }
+      saveState({
+        role: 'participant',
+        sessionCode: data.sessionCode,
+        managerName: data.managerName || '',
+        managerEmail: '',
+        managerToken: '',
+        startedAt: data.startedAt || ''
+      });
+      showView('collector');
+      toast(`Conectado à sessão ${data.sessionCode}!`);
+      SyncManager.syncPending(false);
+    } catch (err) {
+      toast(`Erro ao validar sessão: ${err?.message || 'falha de rede'}`, 4500);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Entrar na Sessão';
+    }
+  }
+
+  async function loadDashboard() {
+    if (!state) return;
+    if (!navigator.onLine) {
+      $('dashSessionInfo').className = 'banner warn';
+      $('dashSessionInfo').textContent = 'Sem internet no momento. Conecte-se para atualizar os números da planilha.';
+      return;
+    }
+    const btn = $('btnRefreshDash');
+    btn.disabled = true;
+    try {
+      const data = await postApi('getDashboard', {
+        sessionCode: state.sessionCode,
+        managerToken: state.managerToken || ''
+      });
+      if (!data.ok) {
+        if (data.code === 'SESSION_CLOSED') handleSessionClosed(data.error);
+        else toast(data.error || 'Falha ao carregar painel.');
+        return;
+      }
+      const t = data.totals || {};
+      const pct = Number(t.pctConcluido || 0);
+      $('dashSessionInfo').className = 'banner info';
+      $('dashSessionInfo').textContent = `Sessão ${data.session.sessionCode} · Gestor: ${data.session.managerName} · Iniciada em ${data.session.startedAt} · Atualizado: ${data.serverTime}`;
+      $('dashPctLabel').textContent = `${pct.toLocaleString('pt-BR')}%`;
+      $('dashProgressFill').style.width = `${Math.min(100, Math.max(0, pct))}%`;
+      $('dashTotalBase').textContent = Number(t.totalBase || 0).toLocaleString('pt-BR');
+      $('dashCounted').textContent = Number(t.totalCounted || 0).toLocaleString('pt-BR');
+      $('dashDivergente').textContent = Number(t.totalDivergente || 0).toLocaleString('pt-BR');
+      $('dashMissing').textContent = Number(t.totalMissing || 0).toLocaleString('pt-BR');
+      $('dashPending').textContent = Number(t.totalPending || 0).toLocaleString('pt-BR');
+      $('dashSessionConfs').textContent = Number(t.sessionConfRows || 0).toLocaleString('pt-BR');
+      $('dashActiveWorkers').textContent = Number(t.activeWorkers || 0).toLocaleString('pt-BR');
+      $('dashConferido').textContent = Number(t.totalConferido || 0).toLocaleString('pt-BR');
+
+      const rec = Array.isArray(data.recentActivity) ? data.recentActivity : [];
+      $('dashRecent').innerHTML = rec.length ? rec.map((x) => `<div class="asset">
+        <strong>${safe(x.plaqueta)} · ${safe(x.bem)}</strong>
+        <small>${safe(x.status)} · ${safe(x.foundSector)} · ${safe(x.foundLocality)} · ${safe(x.worker || '—')} · ${safe(x.datetime)}</small>
+      </div>`).join('') : 'Nenhuma conferência registrada ainda na planilha.';
+    } catch (err) {
+      $('dashSessionInfo').className = 'banner warn';
+      $('dashSessionInfo').textContent = `Não foi possível atualizar o painel: ${err?.message || 'erro de rede'}`;
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function openDashboard(rawCode = '') {
+    clearNotice();
+    if (state && state.sessionCode) {
+      showView('dashboard');
+      await loadDashboard();
+      return;
+    }
+    const code = String(rawCode || '').trim().toUpperCase();
+    if (code.length < 4) return toast('Digite o código da sessão ativa.');
+    if (!navigator.onLine) return toast('Conecte-se à internet para abrir o painel gerencial.');
+
+    const btn = $('btnWatchSession');
+    btn.disabled = true;
+    btn.textContent = 'Verificando...';
+    try {
+      const data = await postApi('validateSession', { sessionCode: code });
+      if (!data.ok || !data.active) {
+        toast(data.error || 'Sessão inválida ou encerrada.', 4500);
+        return;
+      }
+      saveState({
+        role: 'viewer',
+        sessionCode: data.sessionCode,
+        managerName: data.managerName || '',
+        managerEmail: '',
+        managerToken: '',
+        startedAt: data.startedAt || ''
+      });
+      showView('dashboard');
+      await loadDashboard();
+    } catch (err) {
+      toast(`Erro ao abrir painel: ${err?.message || 'falha de rede'}`, 4500);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Abrir Painel';
+    }
+  }
+
+  async function verifySilently() {
+    if (!state || !state.sessionCode || !navigator.onLine || !getConnectionConfig().apiUrl) return;
+    try {
+      const data = await postApi('validateSession', { sessionCode: state.sessionCode });
+      if (data && data.ok && data.active === false) {
+        handleSessionClosed(data.error || 'A sessão de inventário foi encerrada pelo gestor.');
+      }
+    } catch {}
+  }
+
+  function leaveSessionLocally() {
+    if (!confirm('Deseja sair desta sessão neste aparelho?')) return;
+    stopCamera();
+    saveState(null);
+    showView('portal');
+  }
+
+  function copyCode() {
+    const code = getCode();
+    if (!code) return;
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      navigator.clipboard.writeText(code).then(() => toast(`Código ${code} copiado!`)).catch(() => prompt('Copie o código da sessão:', code));
+    } else {
+      prompt('Copie o código da sessão:', code);
+    }
+  }
+
+  function shareWhatsApp() {
+    const code = getCode();
+    if (!code) return;
+    const baseUrl = `${location.origin}${location.pathname}`;
+    const joinLink = `${baseUrl}?session=${encodeURIComponent(code)}`;
+    const text = `Sessão de Inventário Patrimonial aberta!\nCódigo: *${code}*\nAcesse pelo Chrome/Safari: ${joinLink}`;
+    window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, '_blank', 'noopener');
+  }
+
+  function init() {
+    syncSessionUI();
+
+    try {
+      const params = new URLSearchParams(location.search);
+      const qSess = (params.get('session') || '').trim().toUpperCase();
+      if (qSess) {
+        $('joinCode').value = qSess;
+        $('watchCode').value = qSess;
+      }
+      if (state && state.sessionCode) {
+        if (state.role === 'viewer') {
+          showView('dashboard');
+          loadDashboard();
+        } else {
+          showView('collector');
+        }
+        verifySilently();
+      } else {
+        showView('portal');
+        if (qSess) openSubPanel('joinPanel');
+      }
+    } catch {
+      showView('portal');
+    }
+
+    if (checkTimer) clearInterval(checkTimer);
+    checkTimer = setInterval(() => verifySilently(), 60000);
+  }
+
+  return {
+    init,
+    getCode,
+    isManager,
+    openSubPanel,
+    showView,
+    startSession,
+    endSession,
+    joinSession,
+    openDashboard,
+    loadDashboard,
+    verifySilently,
+    handleSessionClosed,
+    leaveSessionLocally,
+    copyCode,
+    shareWhatsApp,
+    getCurrentView: () => currentView
+  };
+})();
+
+// ============================================================================
+// Sincronização em Lote Offline-First (respeitando sessão ativa + GPS)
+// ============================================================================
 const SyncManager = (() => {
   let isSyncing = false;
   let debounceTimer = null;
@@ -416,14 +924,15 @@ const SyncManager = (() => {
   }
 
   async function syncPending(manual = false) {
-    const { apiUrl, pin } = getConnectionConfig();
+    const { apiUrl } = getConnectionConfig();
+    const sessionCode = SessionManager.getCode();
     if (!apiUrl) {
       if (manual) {
-        $('connBox').open = true;
         toast('Informe a URL do Web App do Google Apps Script antes de sincronizar.');
       }
       return;
     }
+    if (!sessionCode) return;
     if (!navigator.onLine) {
       if (manual) toast('Sem internet no momento. As contagens permanecem salvas na fila offline.');
       return;
@@ -449,40 +958,39 @@ const SyncManager = (() => {
     try {
       for (let i = 0; i < pending.length; i += 25) {
         const chunk = pending.slice(i, i + 25);
-        const res = await fetch(apiUrl, {
-          method: 'POST',
-          redirect: 'follow',
-          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-          body: JSON.stringify({
-            action: 'syncBatch',
-            pin,
-            deviceId: DEVICE_ID,
-            events: chunk.map((e) => ({
-              eventId: e.eventId,
-              action: e.action,
-              refEventId: e.refEventId || '',
-              codigo: e.codigo,
-              plaqueta: e.plaqueta,
-              bem: e.bem || '',
-              status: e.status,
-              condition: e.condition,
-              foundSector: e.foundSector,
-              foundLocality: e.foundLocality,
-              originalSector: e.originalSector,
-              originalLocality: e.originalLocality,
-              worker: e.worker,
-              datetime: e.datetime,
-              barcodeRaw: e.barcodeRaw || '',
-              notes: e.notes || '',
-              deviceId: e.deviceId || DEVICE_ID
-            }))
-          })
+        const data = await postApi('syncBatch', {
+          sessionCode,
+          events: chunk.map((e) => ({
+            eventId: e.eventId,
+            action: e.action,
+            refEventId: e.refEventId || '',
+            codigo: e.codigo,
+            plaqueta: e.plaqueta,
+            bem: e.bem || '',
+            status: e.status,
+            condition: e.condition,
+            foundSector: e.foundSector,
+            foundLocality: e.foundLocality,
+            originalSector: e.originalSector,
+            originalLocality: e.originalLocality,
+            worker: e.worker,
+            datetime: e.datetime,
+            barcodeRaw: e.barcodeRaw || '',
+            notes: e.notes || '',
+            deviceId: e.deviceId || DEVICE_ID,
+            sessionCode: e.sessionCode || sessionCode,
+            latitude: e.latitude ?? '',
+            longitude: e.longitude ?? '',
+            gpsAccuracy: e.gpsAccuracy ?? ''
+          }))
         });
 
-        if (!res.ok) throw new Error(`Erro HTTP ${res.status}`);
-        const data = await res.json();
-        if (!data || !data.ok) {
-          throw new Error(data?.error || 'Resposta inválida da planilha');
+        if (!data.ok) {
+          if (data.code === 'SESSION_CLOSED') {
+            SessionManager.handleSessionClosed(data.error);
+            return;
+          }
+          throw new Error(data.error || 'Resposta inválida da planilha');
         }
 
         const syncedIds = [
@@ -539,7 +1047,7 @@ const SyncManager = (() => {
 })();
 
 // ============================================================================
-// Sessão do colaborador e localização
+// Sessão do colaborador e localização física
 // ============================================================================
 function saveSession() {
   try {
@@ -705,37 +1213,52 @@ async function renderAsset(a, code) {
     );
     if (already && !confirm('Este patrimônio já foi contado neste aparelho. Deseja registrar uma nova conferência?')) return;
 
-    const ev = {
-      eventId: makeUuid(),
-      action: 'REGISTRO',
-      refEventId: '',
-      syncStatus: 'pending',
-      syncedAt: null,
-      voided: false,
-      createdAtMs: Date.now(),
-      worker: $('worker').value.trim(),
-      barcodeRaw: code,
-      plaqueta: a.PLAQUETA,
-      codigo: a.CODIGO,
-      bem: a.BEM,
-      status: $('status').value,
-      condition: $('condition').value,
-      foundSector: fs,
-      foundLocality: fl,
-      originalSector: a.SETOR,
-      originalLocality: a.LOCALIDADE,
-      notes: $('notes').value.trim(),
-      datetime: dateNow(),
-      deviceId: DEVICE_ID
-    };
+    const btn = $('saveFound');
+    btn.disabled = true;
+    btn.textContent = 'Salvando...';
+    try {
+      const gps = await GpsService.captureQuick(3000);
+      const ev = {
+        eventId: makeUuid(),
+        action: 'REGISTRO',
+        refEventId: '',
+        syncStatus: 'pending',
+        syncedAt: null,
+        voided: false,
+        createdAtMs: Date.now(),
+        worker: $('worker').value.trim(),
+        barcodeRaw: code,
+        plaqueta: a.PLAQUETA,
+        codigo: a.CODIGO,
+        bem: a.BEM,
+        status: $('status').value,
+        condition: $('condition').value,
+        foundSector: fs,
+        foundLocality: fl,
+        originalSector: a.SETOR,
+        originalLocality: a.LOCALIDADE,
+        notes: $('notes').value.trim(),
+        datetime: dateNow(),
+        deviceId: DEVICE_ID,
+        sessionCode: SessionManager.getCode(),
+        latitude: gps.latitude,
+        longitude: gps.longitude,
+        gpsAccuracy: gps.gpsAccuracy
+      };
 
-    await StorageAdapter.put(ev);
-    activeAsset = null;
-    $('result').innerHTML = '';
-    $('code').value = '';
-    toast('Contagem salva localmente.');
-    await refresh();
-    SyncManager.scheduleSync(2500);
+      await StorageAdapter.put(ev);
+      activeAsset = null;
+      $('result').innerHTML = '';
+      $('code').value = '';
+      toast('Contagem salva localmente.');
+      await refresh();
+      SyncManager.scheduleSync(2500);
+    } finally {
+      if ($('saveFound')) {
+        $('saveFound').disabled = false;
+        $('saveFound').textContent = 'Salvar contagem';
+      }
+    }
   };
 
   $('clearAsset').onclick = () => {
@@ -796,7 +1319,7 @@ async function refresh() {
     <div class="asset-head">
       <div>
         <strong>${safe(x.plaqueta)} · ${safe(x.bem || '')}</strong>
-        <small>${safe(x.status)} · ${safe(x.foundSector)} · ${safe(x.foundLocality)} · ${safe(x.datetime)}</small>
+        <small>${safe(x.status)} · ${safe(x.foundSector)} · ${safe(x.foundLocality)} · ${safe(x.datetime)}${x.latitude !== '' && x.latitude !== undefined ? ` · GPS ±${safe(x.gpsAccuracy)}m` : ''}</small>
         <span class="pill ${x.syncStatus === 'synced' ? 'ok' : 'warn'}" style="margin-top:5px">${x.syncStatus === 'synced' ? 'Sincronizado' : 'Pendente envio'}</span>
       </div>
       <button type="button" class="danger btn-sm" data-del="${safe(x.eventId)}">Excluir</button>
@@ -830,6 +1353,34 @@ function download(content, name, type) {
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1500);
+}
+
+async function exportLocalCsv() {
+  const ev = (await StorageAdapter.getAll()).filter((x) => x.action === 'REGISTRO' && !x.voided);
+  if (!ev.length) return toast('Ainda não há contagens para exportar.');
+  const extra = [
+    'SITUACAO_INVENTARIO', 'ESTADO_CONSERVACAO', 'SETOR_ENCONTRADO', 'LOCALIDADE_ENCONTRADA',
+    'COLABORADOR', 'DATA_HORA_CONTAGEM', 'CODIGO_LIDO', 'OBSERVACOES',
+    'EVENT_ID', 'SYNC_STATUS', 'SESSION_CODE', 'LATITUDE', 'LONGITUDE', 'PRECISAO_GPS'
+  ];
+  const lines = [[...CATALOG_HEADERS, ...extra].map(csvCell).join(';')];
+  for (const e of ev) {
+    lines.push([
+      e.codigo, e.plaqueta, e.bem, e.originalSector, e.originalLocality,
+      e.status, e.condition, e.foundSector, e.foundLocality, e.worker,
+      e.datetime, e.barcodeRaw, e.notes, e.eventId, e.syncStatus,
+      e.sessionCode || '', e.latitude ?? '', e.longitude ?? '', e.gpsAccuracy ?? ''
+    ].map(csvCell).join(';'));
+  }
+  download('\ufeff' + lines.join('\r\n'), 'inventario_contado_local.csv', 'text/csv;charset=utf-8');
+  toast('Arquivo CSV local exportado.');
+}
+
+async function exportLocalJson() {
+  const ev = await StorageAdapter.getAll();
+  if (!ev.length) return toast('Ainda não há contagens para fazer cópia de segurança.');
+  download(JSON.stringify({ createdAt: dateNow(), deviceId: DEVICE_ID, events: ev }, null, 2), 'backup_inventario.json', 'application/json');
+  toast('Cópia de segurança (JSON) exportada.');
 }
 
 // ============================================================================
@@ -1482,6 +2033,39 @@ function stopCamera() {
 // ============================================================================
 // Eventos de interface e inicialização
 // ============================================================================
+$('openManagerBtn').onclick = () => SessionManager.openSubPanel('managerPanel');
+$('openJoinBtn').onclick = () => SessionManager.openSubPanel('joinPanel');
+$('openWatchBtn').onclick = () => SessionManager.openSubPanel('watchPanel');
+
+$('btnStartSession').onclick = () => SessionManager.startSession();
+$('mgrPassword').addEventListener('keydown', (e) => { if (e.key === 'Enter') SessionManager.startSession(); });
+$('btnEndSession').onclick = () => SessionManager.endSession();
+$('btnCollectorEnd').onclick = () => SessionManager.endSession();
+$('btnCopyCode').onclick = () => SessionManager.copyCode();
+$('btnShareWhatsApp').onclick = () => SessionManager.shareWhatsApp();
+$('btnMgrGoCollect').onclick = () => SessionManager.showView('collector');
+$('btnMgrGoDash').onclick = () => SessionManager.openDashboard();
+
+$('btnJoinSession').onclick = () => SessionManager.joinSession($('joinCode').value);
+$('joinCode').addEventListener('keydown', (e) => { if (e.key === 'Enter') SessionManager.joinSession($('joinCode').value); });
+
+$('btnWatchSession').onclick = () => SessionManager.openDashboard($('watchCode').value);
+$('watchCode').addEventListener('keydown', (e) => { if (e.key === 'Enter') SessionManager.openDashboard($('watchCode').value); });
+
+$('btnCollectorDash').onclick = () => SessionManager.openDashboard();
+$('btnCollectorPortal').onclick = () => {
+  if (SessionManager.isManager()) SessionManager.showView('portal');
+  else SessionManager.leaveSessionLocally();
+};
+$('btnRefreshDash').onclick = () => SessionManager.loadDashboard();
+$('btnDashToCollect').onclick = () => SessionManager.showView('collector');
+$('btnDashToPortal').onclick = () => {
+  if (SessionManager.isManager() || confirm('Voltar ao portal inicial?')) {
+    if (!SessionManager.isManager()) SessionManager.leaveSessionLocally();
+    else SessionManager.showView('portal');
+  }
+};
+
 $('saveConn').onclick = () => {
   saveConnectionConfig($('apiUrl').value, $('teamPin').value);
   updateConnectionUI('Configuração salva neste aparelho.');
@@ -1561,28 +2145,10 @@ $('photoInput').onchange = async (e) => {
   }
 };
 
-$('export').onclick = async () => {
-  const ev = (await StorageAdapter.getAll()).filter((x) => x.action === 'REGISTRO' && !x.voided);
-  if (!ev.length) return toast('Ainda não há contagens para exportar.');
-  const extra = ['SITUACAO_INVENTARIO', 'ESTADO_CONSERVACAO', 'SETOR_ENCONTRADO', 'LOCALIDADE_ENCONTRADA', 'COLABORADOR', 'DATA_HORA_CONTAGEM', 'CODIGO_LIDO', 'OBSERVACOES', 'EVENT_ID', 'SYNC_STATUS'];
-  const lines = [[...CATALOG_HEADERS, ...extra].map(csvCell).join(';')];
-  for (const e of ev) {
-    lines.push([
-      e.codigo, e.plaqueta, e.bem, e.originalSector, e.originalLocality,
-      e.status, e.condition, e.foundSector, e.foundLocality, e.worker,
-      e.datetime, e.barcodeRaw, e.notes, e.eventId, e.syncStatus
-    ].map(csvCell).join(';'));
-  }
-  download('\ufeff' + lines.join('\r\n'), 'inventario_contado_local.csv', 'text/csv;charset=utf-8');
-  toast('Arquivo CSV local exportado.');
-};
-
-$('backup').onclick = async () => {
-  const ev = await StorageAdapter.getAll();
-  if (!ev.length) return toast('Ainda não há contagens para fazer cópia de segurança.');
-  download(JSON.stringify({ createdAt: dateNow(), deviceId: DEVICE_ID, events: ev }, null, 2), 'backup_inventario.json', 'application/json');
-  toast('Cópia de segurança (JSON) exportada.');
-};
+$('export').onclick = exportLocalCsv;
+$('rescueExportCsv').onclick = exportLocalCsv;
+$('backup').onclick = exportLocalJson;
+$('rescueExportJson').onclick = exportLocalJson;
 
 $('importBtn').onclick = () => $('importInput').click();
 $('importInput').onchange = async (e) => {
@@ -1634,42 +2200,63 @@ $('search').oninput = () => {
         return toast('Este bem já foi registrado como não localizado neste aparelho.');
       }
       if (!confirm('Confirma que o bem foi procurado e não localizado?')) return;
-      await StorageAdapter.put({
-        eventId: makeUuid(),
-        action: 'REGISTRO',
-        refEventId: '',
-        syncStatus: 'pending',
-        syncedAt: null,
-        voided: false,
-        createdAtMs: Date.now(),
-        worker: $('worker').value.trim(),
-        barcodeRaw: '',
-        plaqueta: a.PLAQUETA,
-        codigo: a.CODIGO,
-        bem: a.BEM,
-        status: 'Não localizado',
-        condition: '',
-        foundSector: $('sector').value,
-        foundLocality: $('locality').value,
-        originalSector: a.SETOR,
-        originalLocality: a.LOCALIDADE,
-        notes: 'Bem procurado e não localizado',
-        datetime: dateNow(),
-        deviceId: DEVICE_ID
-      });
-      toast('Não localização registrada.');
-      await refresh();
-      SyncManager.scheduleSync(2500);
+      b.disabled = true;
+      b.textContent = 'Registrando...';
+      try {
+        const gps = await GpsService.captureQuick(3000);
+        await StorageAdapter.put({
+          eventId: makeUuid(),
+          action: 'REGISTRO',
+          refEventId: '',
+          syncStatus: 'pending',
+          syncedAt: null,
+          voided: false,
+          createdAtMs: Date.now(),
+          worker: $('worker').value.trim(),
+          barcodeRaw: '',
+          plaqueta: a.PLAQUETA,
+          codigo: a.CODIGO,
+          bem: a.BEM,
+          status: 'Não localizado',
+          condition: '',
+          foundSector: $('sector').value,
+          foundLocality: $('locality').value,
+          originalSector: a.SETOR,
+          originalLocality: a.LOCALIDADE,
+          notes: 'Bem procurado e não localizado',
+          datetime: dateNow(),
+          deviceId: DEVICE_ID,
+          sessionCode: SessionManager.getCode(),
+          latitude: gps.latitude,
+          longitude: gps.longitude,
+          gpsAccuracy: gps.gpsAccuracy
+        });
+        toast('Não localização registrada.');
+        await refresh();
+        SyncManager.scheduleSync(2500);
+      } finally {
+        if (b) {
+          b.disabled = false;
+          b.textContent = 'Registrar como não localizado';
+        }
+      }
     };
   });
 };
 
 window.addEventListener('online', () => {
   updateConnectionUI();
+  SessionManager.verifySilently();
   SyncManager.syncPending(false);
 });
 window.addEventListener('offline', () => updateConnectionUI());
-document.addEventListener('visibilitychange', () => { if (document.hidden && stream) stopCamera(); });
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    if (stream) stopCamera();
+  } else {
+    SessionManager.verifySilently();
+  }
+});
 window.addEventListener('pagehide', stopCamera);
 
 setInterval(() => {
@@ -1686,7 +2273,10 @@ configureCameraModeUI();
 updateConnectionUI();
 BarcodeEngine.init().catch(() => {});
 StorageAdapter.init()
-  .then(() => loadCatalog())
+  .then(() => {
+    SessionManager.init();
+    return loadCatalog();
+  })
   .then(() => SyncManager.syncPending(false))
   .catch(() => {
     $('headerSub').textContent = 'Erro ao carregar catálogo local.';

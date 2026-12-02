@@ -32,7 +32,7 @@ button,.btn{font:inherit;border:0;border-radius:10px;padding:12px 14px;font-weig
 button:disabled{opacity:.5;cursor:not-allowed}
 .primary{background:#146b55;color:#fff}
 .secondary{background:#e8f1ee;color:#174d40}
-.danger{background:#fff0ed;color:#9c3424}
+.danger{background:#fff0ed;color:#9c3424;border:1px solid #f4cbc3}
 .btn-sm{padding:6px 10px;font-size:12px;min-height:32px;border-radius:8px}
 .row{display:flex;gap:8px;flex-wrap:wrap}.row>*{flex:1;min-width:120px}
 .stats{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}
@@ -48,9 +48,23 @@ button:disabled{opacity:.5;cursor:not-allowed}
 .banner small{display:block;margin-top:6px;opacity:.85;font-size:11px;word-break:break-word}
 .banner.info{background:#eef6f4;border:1px solid #cde2dc;color:#1c4b40}
 .banner.warn{background:#fff6e5;border:1px solid #f2d49b;color:#7a4a00}
+.banner.err{background:#fdeceb;border:1px solid #f5c2bd;color:#8f251b}
 details.conn-box summary{cursor:pointer;font-weight:700;font-size:14px;color:#174d40;list-style:none;display:flex;justify-content:space-between;align-items:center}
 details.conn-box summary::-webkit-details-marker{display:none}
 details.conn-box[open] summary{margin-bottom:10px;padding-bottom:8px;border-bottom:1px solid #e4ece9}
+.portal-grid{display:grid;gap:10px;margin-top:8px}
+.portal-btn{display:flex;flex-direction:column;align-items:flex-start;text-align:left;padding:14px;border-radius:12px;border:1px solid #cfe0db;background:#f7fbf9;color:#172b28;width:100%}
+.portal-btn.is-primary{background:#146b55;color:#fff;border-color:#146b55}
+.portal-btn strong{font-size:16px;margin-bottom:3px;display:block}
+.portal-btn span{font-size:12px;font-weight:500;opacity:.88;line-height:1.35}
+.portal-sub{margin-top:10px;padding:12px;border-radius:12px;background:#f7faf9;border:1px solid #d9e5e1}
+.session-code-box{background:#123b35;color:#fff;border-radius:12px;padding:14px;text-align:center;margin:10px 0}
+.session-code-box small{display:block;font-size:11px;opacity:.85;text-transform:uppercase;letter-spacing:.08em}
+.session-code-box b{display:block;font-size:32px;letter-spacing:.22em;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;margin-top:4px}
+.session-bar{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
+.session-bar-actions{display:flex;gap:6px;flex-wrap:wrap}
+.progress-track{width:100%;height:12px;background:#e4eeea;border-radius:99px;overflow:hidden;margin:8px 0}
+.progress-fill{height:100%;background:#146b55;width:0%;transition:width .3s ease}
 .cam-wrap{position:relative;width:100%;border-radius:12px;overflow:hidden;background:#10201c;margin-bottom:10px;min-height:240px;aspect-ratio:4/3;max-height:340px}
 #camera{width:100%;height:100%;object-fit:cover;display:block}
 .cam-guide{position:absolute;inset:0;pointer-events:none;display:flex;align-items:center;justify-content:center}
@@ -66,7 +80,14 @@ details.conn-box[open] summary{margin-bottom:10px;padding-bottom:8px;border-bott
 footer{font-size:11px;color:#63756f;text-align:center;padding:8px 12px 24px}
 .hidden{display:none!important}
 .sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
-@media(min-width:650px){main{grid-template-columns:1fr 1fr}.wide{grid-column:1/-1}}
+@media(min-width:650px){
+  .collector-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  .collector-grid .wide{grid-column:1/-1}
+  .wide{grid-column:1/-1}
+}
+@media(max-width:649px){
+  .collector-grid{display:grid;grid-template-columns:1fr;gap:12px}
+}
 </style>
 </head>
 <body>
@@ -77,6 +98,7 @@ footer{font-size:11px;color:#63756f;text-align:center;padding:8px 12px 24px}
       <p id="headerSub">Carregando base cadastrada...</p>
     </div>
     <div class="head-badges">
+      <span id="sessionBadge" class="hbadge hidden">Sessão: —</span>
       <span id="netBadge" class="hbadge">Verificando rede...</span>
       <span id="syncBadge" class="hbadge">Planilha: não configurada</span>
     </div>
@@ -85,8 +107,81 @@ footer{font-size:11px;color:#63756f;text-align:center;padding:8px 12px 24px}
 <main>
   <div id="storageWarn" class="banner warn wide hidden">Atenção: o navegador bloqueou o armazenamento persistente (IndexedDB/localStorage). Suas contagens ficam em memória nesta aba — exporte o CSV ou JSON antes de fechar.</div>
 
-  <section class="card wide">
-    <details id="connBox" class="conn-box">
+  <!-- ======================================================================= -->
+  <!-- PORTAL INICIAL (3 BOTÕES: INICIAR / PARTICIPAR / ACOMPANHAR)            -->
+  <!-- ======================================================================= -->
+  <section id="portalView" class="card wide">
+    <h2>Acesso ao Inventário</h2>
+    <p class="hint" style="margin-top:0">As contagens só podem ser enviadas durante uma sessão oficial aberta pelo gestor.</p>
+
+    <div id="portalNotice" class="banner err hidden"></div>
+
+    <div id="offlineRescueBox" class="banner warn hidden">
+      <strong style="display:block;margin-bottom:4px">Leituras locais pendentes encontradas</strong>
+      <span id="offlineRescueText">Há contagens salvas neste aparelho que ainda não foram enviadas antes do encerramento da sessão. Exporte para não perder seus registros:</span>
+      <div class="row" style="margin-top:8px">
+        <button type="button" class="secondary btn-sm" id="rescueExportCsv">Exportar CSV local</button>
+        <button type="button" class="secondary btn-sm" id="rescueExportJson">Exportar JSON</button>
+      </div>
+    </div>
+
+    <div class="portal-grid">
+      <button type="button" class="portal-btn is-primary" id="openManagerBtn">
+        <strong>🎛️ Iniciar Inventário</strong>
+        <span>Acesso do gestor (e-mail e senha da aba GESTORES) para gerar o código da sessão ou encerrar a coleta.</span>
+      </button>
+
+      <div id="managerPanel" class="portal-sub hidden">
+        <div id="managerLoginForm">
+          <label for="mgrEmail" style="margin-top:0">E-mail do gestor</label>
+          <input id="mgrEmail" type="email" autocomplete="username" placeholder="gestor@exemplo.com">
+          <label for="mgrPassword">Senha</label>
+          <input id="mgrPassword" type="password" autocomplete="current-password" placeholder="Senha cadastrada na aba GESTORES">
+          <button type="button" class="primary" id="btnStartSession" style="width:100%;margin-top:10px">Autenticar e abrir sessão</button>
+        </div>
+
+        <div id="managerActiveBox" class="hidden">
+          <div class="session-code-box">
+            <small>Código da Sessão Ativa</small>
+            <b id="mgrSessionCode">------</b>
+          </div>
+          <p id="mgrSessionMeta" class="hint" style="text-align:center;margin:4px 0 10px"></p>
+          <div class="row">
+            <button type="button" class="secondary btn-sm" id="btnCopyCode">Copiar código</button>
+            <button type="button" class="secondary btn-sm" id="btnShareWhatsApp">Enviar no WhatsApp</button>
+          </div>
+          <div class="row" style="margin-top:8px">
+            <button type="button" class="primary" id="btnMgrGoCollect">Ir para Coleta</button>
+            <button type="button" class="secondary" id="btnMgrGoDash">Acompanhar</button>
+          </div>
+          <button type="button" class="danger" id="btnEndSession" style="width:100%;margin-top:8px">Encerrar Inventário</button>
+        </div>
+      </div>
+
+      <button type="button" class="portal-btn" id="openJoinBtn">
+        <strong>📱 Participar do Inventário</strong>
+        <span>Digite o código da sessão ativa fornecido pelo gestor para iniciar a conferência no celular.</span>
+      </button>
+
+      <div id="joinPanel" class="portal-sub hidden">
+        <label for="joinCode" style="margin-top:0">Código da sessão (6 caracteres)</label>
+        <input id="joinCode" maxlength="6" autocapitalize="characters" autocomplete="off" spellcheck="false" placeholder="Ex.: A7K9M2" style="text-transform:uppercase;letter-spacing:.15em;font-weight:700;text-align:center">
+        <button type="button" class="primary" id="btnJoinSession" style="width:100%;margin-top:10px">Entrar na Sessão</button>
+      </div>
+
+      <button type="button" class="portal-btn" id="openWatchBtn">
+        <strong>📊 Acompanhar</strong>
+        <span>Visualizar indicadores gerais e andamento em tempo real usando o código da sessão ou acesso de gestor.</span>
+      </button>
+
+      <div id="watchPanel" class="portal-sub hidden">
+        <label for="watchCode" style="margin-top:0">Código da sessão para acompanhamento</label>
+        <input id="watchCode" maxlength="6" autocapitalize="characters" autocomplete="off" spellcheck="false" placeholder="Ex.: A7K9M2" style="text-transform:uppercase;letter-spacing:.15em;font-weight:700;text-align:center">
+        <button type="button" class="primary" id="btnWatchSession" style="width:100%;margin-top:10px">Abrir Painel</button>
+      </div>
+    </div>
+
+    <details id="connBox" class="conn-box" style="margin-top:14px;padding-top:10px;border-top:1px solid #e4ece9">
       <summary>
         <span>Conexão com Google Planilhas</span>
         <span id="connSummaryPill" class="pill warn">Não configurada</span>
@@ -99,80 +194,141 @@ footer{font-size:11px;color:#63756f;text-align:center;padding:8px 12px 24px}
         <button type="button" class="primary" id="saveConn">Salvar configuração</button>
         <button type="button" class="secondary" id="testConn">Testar conexão</button>
       </div>
-      <p class="hint" style="margin-bottom:0">As leituras são salvas localmente primeiro e enviadas automaticamente à planilha em segundo plano quando houver internet.</p>
+      <p class="hint" style="margin-bottom:0">As leituras são salvas localmente primeiro e enviadas automaticamente à planilha quando houver internet.</p>
     </details>
   </section>
 
-  <section class="card wide">
-    <h2>1. Identificação do colaborador e localização</h2>
-    <label for="worker">Colaborador</label>
-    <input id="worker" placeholder="Nome do responsável pela contagem">
-    <div class="row">
-      <div><label for="sector">SETOR (padrão da planilha)</label><select id="sector"><option value="">Selecione o setor</option></select></div>
-      <div><label for="locality">LOCALIDADE (padrão da planilha)</label><select id="locality"><option value="">Selecione a localidade</option></select></div>
-    </div>
-    <p class="hint">A localização selecionada ficará salva neste aparelho e será aplicada às próximas leituras. Altere-a somente quando mudar de local.</p>
-    <div id="activeLocation" class="pill warn">Localização não definida</div>
-  </section>
+  <!-- ======================================================================= -->
+  <!-- COLETOR EM CAMPO (PRESERVANDO CÂMERA AO VIVO, ZXING E FILA OFFLINE)     -->
+  <!-- ======================================================================= -->
+  <div id="collectorView" class="collector-grid wide hidden">
+    <section id="sessionBar" class="card wide">
+      <div class="session-bar">
+        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+          <span id="activeSessionPill" class="pill ok">Sessão ativa: —</span>
+          <span id="gpsBadge" class="pill">GPS: aguardando</span>
+        </div>
+        <div class="session-bar-actions">
+          <button type="button" class="secondary btn-sm" id="btnCollectorDash">Acompanhar</button>
+          <button type="button" class="secondary btn-sm" id="btnCollectorPortal">Portal</button>
+          <button type="button" class="danger btn-sm hidden" id="btnCollectorEnd">Encerrar</button>
+        </div>
+      </div>
+    </section>
 
-  <section class="card">
-    <h2>2. Ler plaqueta</h2>
-    <div id="camModeInfo" class="banner info">Verificando recursos de câmera do navegador...</div>
-    <div id="camWrap" class="cam-wrap hidden">
-      <video id="camera" autoplay playsinline webkit-playsinline muted></video>
-      <div class="cam-guide"><div class="cam-box"></div></div>
-      <div id="camBadge" class="cam-badge">Alinhe o código de barras na faixa central</div>
-    </div>
-    <div id="camTools" class="cam-tools hidden">
-      <button type="button" class="secondary btn-sm hidden" id="torchBtn">Lanterna: Desligada</button>
-      <button type="button" class="secondary btn-sm hidden" id="zoomBtn">Zoom: 1x</button>
-      <button type="button" class="secondary btn-sm hidden" id="switchCamBtn">Trocar câmera</button>
-    </div>
-    <div id="liveCamRow" class="row">
-      <button type="button" class="primary" id="startCam">Abrir câmera</button>
-      <button type="button" class="secondary" id="stopCam" disabled>Fechar câmera</button>
-    </div>
-    <label for="photoInput" class="btn secondary" id="photoCam" style="margin-top:8px">Fotografar código (câmera nativa)</label>
-    <input id="photoInput" type="file" accept="image/*" capture="environment" class="sr-only">
-    <canvas id="scanCanvas" class="hidden"></canvas>
-    <div id="photoProgress" class="hint hidden" style="margin-top:6px;font-weight:600;color:#146b55">Analisando imagem da plaqueta...</div>
-    <label for="code">Código lido ou digitado</label>
-    <input id="code" inputmode="text" autocapitalize="characters" autocomplete="off" spellcheck="false" placeholder="Ex.: 11 000000180913 ou 180913">
-    <button type="button" class="primary" id="lookup" style="width:100%;margin-top:9px" disabled>Carregando base...</button>
-    <p class="hint">O prefixo estadual “11” é removido automaticamente na busca. Também aceita apenas o final numérico (ex.: 180913) ou plaquetas alfanuméricas (ex.: SOFT-...).</p>
-    <div id="result"></div>
-  </section>
+    <section class="card wide">
+      <h2>1. Identificação do colaborador e localização</h2>
+      <label for="worker">Colaborador</label>
+      <input id="worker" placeholder="Nome do responsável pela contagem">
+      <div class="row">
+        <div><label for="sector">SETOR (padrão da planilha)</label><select id="sector"><option value="">Selecione o setor</option></select></div>
+        <div><label for="locality">LOCALIDADE (padrão da planilha)</label><select id="locality"><option value="">Selecione a localidade</option></select></div>
+      </div>
+      <p class="hint">A localização selecionada ficará salva neste aparelho e será aplicada às próximas leituras. Altere-a somente quando mudar de local.</p>
+      <div id="activeLocation" class="pill warn">Localização não definida</div>
+    </section>
 
-  <section class="card">
-    <h2>3. Resumo e sincronização</h2>
-    <div class="stats">
-      <div class="stat"><b id="countFound">0</b><span>Contados</span></div>
-      <div class="stat"><b id="countNo">0</b><span>Não localizados</span></div>
-      <div class="stat"><b id="countPending">0</b><span>Pendentes envio</span></div>
-      <div class="stat"><b id="countAll">...</b><span>Total na base</span></div>
+    <section class="card">
+      <h2>2. Ler plaqueta</h2>
+      <div id="camModeInfo" class="banner info">Verificando recursos de câmera do navegador...</div>
+      <div id="camWrap" class="cam-wrap hidden">
+        <video id="camera" autoplay playsinline webkit-playsinline muted></video>
+        <div class="cam-guide"><div class="cam-box"></div></div>
+        <div id="camBadge" class="cam-badge">Alinhe o código de barras na faixa central</div>
+      </div>
+      <div id="camTools" class="cam-tools hidden">
+        <button type="button" class="secondary btn-sm hidden" id="torchBtn">Lanterna: Desligada</button>
+        <button type="button" class="secondary btn-sm hidden" id="zoomBtn">Zoom: 1x</button>
+        <button type="button" class="secondary btn-sm hidden" id="switchCamBtn">Trocar câmera</button>
+      </div>
+      <div id="liveCamRow" class="row">
+        <button type="button" class="primary" id="startCam">Abrir câmera</button>
+        <button type="button" class="secondary" id="stopCam" disabled>Fechar câmera</button>
+      </div>
+      <label for="photoInput" class="btn secondary" id="photoCam" style="margin-top:8px">Fotografar código (câmera nativa)</label>
+      <input id="photoInput" type="file" accept="image/*" capture="environment" class="sr-only">
+      <canvas id="scanCanvas" class="hidden"></canvas>
+      <div id="photoProgress" class="hint hidden" style="margin-top:6px;font-weight:600;color:#146b55">Analisando imagem da plaqueta...</div>
+      <label for="code">Código lido ou digitado</label>
+      <input id="code" inputmode="text" autocapitalize="characters" autocomplete="off" spellcheck="false" placeholder="Ex.: 11 000000180913 ou 180913">
+      <button type="button" class="primary" id="lookup" style="width:100%;margin-top:9px" disabled>Carregando base...</button>
+      <p class="hint">O prefixo estadual “11” é removido automaticamente na busca. Também aceita apenas o final numérico (ex.: 180913) ou plaquetas alfanuméricas (ex.: SOFT-...).</p>
+      <div id="result"></div>
+    </section>
+
+    <section class="card">
+      <h2>3. Resumo e sincronização</h2>
+      <div class="stats">
+        <div class="stat"><b id="countFound">0</b><span>Contados</span></div>
+        <div class="stat"><b id="countNo">0</b><span>Não localizados</span></div>
+        <div class="stat"><b id="countPending">0</b><span>Pendentes envio</span></div>
+        <div class="stat"><b id="countAll">...</b><span>Total na base</span></div>
+      </div>
+      <p id="syncInfo" class="hint" style="margin-top:10px">Configure a URL do Google Apps Script para sincronizar com a planilha central.</p>
+      <button type="button" class="primary" id="syncNow" style="width:100%;margin-top:6px">Sincronizar com Planilha agora</button>
+      <button type="button" class="secondary" id="export" style="width:100%;margin-top:8px">Exportar CSV local (Excel)</button>
+      <button type="button" class="secondary" id="backup" style="width:100%;margin-top:8px">Exportar cópia de segurança (JSON)</button>
+      <button type="button" class="secondary" id="importBtn" style="width:100%;margin-top:8px">Importar cópia de segurança (JSON)</button>
+      <input id="importInput" type="file" accept=".json,application/json" class="sr-only">
+    </section>
+
+    <section class="card wide">
+      <h2>Últimas conferências</h2>
+      <div id="recent" class="hint">Nenhum bem contado neste aparelho.</div>
+    </section>
+
+    <section class="card wide">
+      <h2>4. Consultar / marcar bem não localizado</h2>
+      <label for="search">Pesquisar por plaqueta, código ou descrição</label>
+      <input id="search" placeholder="Digite a plaqueta, código ou parte da descrição">
+      <div id="searchResults" class="hint">Digite pelo menos 3 caracteres.</div>
+      <p class="hint">Use “Não localizado” somente depois de procurar fisicamente o bem na área sob sua responsabilidade.</p>
+    </section>
+  </div>
+
+  <!-- ======================================================================= -->
+  <!-- PAINEL GERENCIAL ("ACOMPANHAR" — CICLO 1)                               -->
+  <!-- ======================================================================= -->
+  <section id="dashboardView" class="card wide hidden">
+    <div class="session-bar" style="margin-bottom:10px">
+      <h2 style="margin:0">Painel de Acompanhamento</h2>
+      <div class="session-bar-actions">
+        <button type="button" class="primary btn-sm" id="btnRefreshDash">Atualizar</button>
+        <button type="button" class="secondary btn-sm hidden" id="btnDashToCollect">Coletar</button>
+        <button type="button" class="secondary btn-sm" id="btnDashToPortal">Portal</button>
+      </div>
     </div>
-    <p id="syncInfo" class="hint" style="margin-top:10px">Configure a URL do Google Apps Script para sincronizar com a planilha central.</p>
-    <button type="button" class="primary" id="syncNow" style="width:100%;margin-top:6px">Sincronizar com Planilha agora</button>
-    <button type="button" class="secondary" id="export" style="width:100%;margin-top:8px">Exportar CSV local (Excel)</button>
-    <button type="button" class="secondary" id="backup" style="width:100%;margin-top:8px">Exportar cópia de segurança (JSON)</button>
-    <button type="button" class="secondary" id="importBtn" style="width:100%;margin-top:8px">Importar cópia de segurança (JSON)</button>
-    <input id="importInput" type="file" accept=".json,application/json" class="sr-only">
-  </section>
 
-  <section class="card wide">
-    <h2>Últimas conferências</h2>
-    <div id="recent" class="hint">Nenhum bem contado neste aparelho.</div>
-  </section>
+    <div id="dashSessionInfo" class="banner info">Carregando indicadores da sessão...</div>
 
-  <section class="card wide">
-    <h2>4. Consultar / marcar bem não localizado</h2>
-    <label for="search">Pesquisar por plaqueta, código ou descrição</label>
-    <input id="search" placeholder="Digite a plaqueta, código ou parte da descrição">
-    <div id="searchResults" class="hint">Digite pelo menos 3 caracteres.</div>
-    <p class="hint">Use “Não localizado” somente depois de procurar fisicamente o bem na área sob sua responsabilidade.</p>
+    <div>
+      <div style="display:flex;justify-content:space-between;font-size:12px;font-weight:700">
+        <span>Progresso Geral do Inventário</span>
+        <span id="dashPctLabel">0%</span>
+      </div>
+      <div class="progress-track"><div id="dashProgressFill" class="progress-fill"></div></div>
+    </div>
+
+    <div class="stats" style="margin-top:10px">
+      <div class="stat"><b id="dashTotalBase">—</b><span>Total na base</span></div>
+      <div class="stat"><b id="dashCounted">0</b><span>Contados</span></div>
+      <div class="stat"><b id="dashDivergente">0</b><span>Divergências</span></div>
+      <div class="stat"><b id="dashMissing">0</b><span>Não localizados</span></div>
+      <div class="stat"><b id="dashPending">—</b><span>Pendentes</span></div>
+      <div class="stat"><b id="dashSessionConfs">0</b><span>Leituras na sessão</span></div>
+      <div class="stat"><b id="dashActiveWorkers">0</b><span>Coletores ativos</span></div>
+      <div class="stat"><b id="dashConferido">0</b><span>Conferidos OK</span></div>
+    </div>
+
+    <div class="banner info" style="margin-top:12px;margin-bottom:8px">
+      <strong>Área reservada (Ciclo 2):</strong> Matriz detalhada estilo ScanDisk por setores e localidades será incorporada nesta tela na próxima etapa.
+    </div>
+
+    <h2 style="margin-top:14px">Últimas leituras registradas na planilha</h2>
+    <div id="dashRecent" class="hint">Carregando...</div>
   </section>
 </main>
-<footer>Aplicativo PWA offline · Fila local persistente com envio automático em lote para Google Planilhas.</footer>
+<footer>Aplicativo PWA offline · Sessões controladas com captura GPS e sincronização em lote para Google Planilhas.</footer>
 <div id="toast" role="status" aria-live="polite"></div>
 <script src="./zxing.min.js"></script>
 <script src="./app.js"></script>
