@@ -21,6 +21,7 @@ header p{margin:0;font-size:12px;opacity:.88}
 .hbadge.warn{background:#b86b00;color:#fff}
 .hbadge.err{background:#b83227;color:#fff}
 main{max-width:780px;margin:auto;padding:14px;display:grid;gap:12px}
+body.dash-wide main{max-width:1460px}
 .card{background:#fff;border:1px solid #dce5e2;border-radius:14px;padding:14px;box-shadow:0 2px 8px #193d3410}
 h2{font-size:16px;margin:0 0 12px}
 .hint{font-size:12px;color:#60736e;line-height:1.45}
@@ -61,8 +62,9 @@ details.conn-box[open] summary{margin-bottom:10px;padding-bottom:8px;border-bott
 .session-code-box{background:#123b35;color:#fff;border-radius:12px;padding:14px;text-align:center;margin:10px 0}
 .session-code-box small{display:block;font-size:11px;opacity:.85;text-transform:uppercase;letter-spacing:.08em}
 .session-code-box b{display:block;font-size:32px;letter-spacing:.22em;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;margin-top:4px}
+.session-code-box .inv-tag{display:inline-block;margin-bottom:6px;background:rgba(89,227,181,.2);color:#9bf6d8;padding:3px 10px;border-radius:99px;font-size:12px;font-weight:700;letter-spacing:.06em}
 .session-bar{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
-.session-bar-actions{display:flex;gap:6px;flex-wrap:wrap}
+.session-bar-actions{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
 .progress-track{width:100%;height:12px;background:#e4eeea;border-radius:99px;overflow:hidden;margin:8px 0}
 .progress-fill{height:100%;background:#146b55;width:0%;transition:width .3s ease}
 .cam-wrap{position:relative;width:100%;border-radius:12px;overflow:hidden;background:#10201c;margin-bottom:10px;min-height:240px;aspect-ratio:4/3;max-height:340px}
@@ -80,6 +82,46 @@ details.conn-box[open] summary{margin-bottom:10px;padding-bottom:8px;border-bott
 footer{font-size:11px;color:#63756f;text-align:center;padding:8px 12px 24px}
 .hidden{display:none!important}
 .sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+
+/* Dashboard Widescreen + ScanDisk + Setores + Modo TV */
+.dash-layout{display:grid;grid-template-columns:1fr;gap:12px}
+.dash-left,.dash-right{display:grid;gap:12px;align-content:start}
+@media(min-width:1100px){
+  .dash-layout{grid-template-columns:minmax(360px,450px) 1fr;gap:14px;align-items:start}
+}
+.dash-subcard{background:#f9fbfa;border:1px solid #dce5e2;border-radius:12px;padding:12px}
+.legend-bar{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}
+.leg-btn{display:inline-flex;align-items:center;gap:6px;padding:6px 10px;min-height:34px;font-size:12px;border-radius:99px;border:1px solid #cddad6;background:#fff;color:#172b28;font-weight:650}
+.leg-btn.active{background:#123b35;color:#fff;border-color:#123b35}
+.swatch{width:10px;height:10px;border-radius:3px;display:inline-block;flex-shrink:0}
+.scandisk-wrap{background:#0e1b18;border-radius:10px;padding:8px;border:1px solid #213a34;overflow:hidden}
+#scandiskCanvas{width:100%;display:block;cursor:pointer;touch-action:manipulation;border-radius:6px}
+.sector-controls{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px}
+.sector-controls select,.sector-controls input{min-height:38px;padding:8px 10px;font-size:14px;flex:1;min-width:130px}
+.sector-list{display:grid;gap:8px;max-height:420px;overflow-y:auto;padding-right:2px}
+.sector-card{background:#fff;border:1px solid #dbe5e1;border-radius:10px;padding:10px;cursor:pointer;text-align:left;width:100%;min-height:0;font-weight:500;transition:border-color .15s,box-shadow .15s}
+.sector-card:hover{border-color:#146b55}
+.sector-card.active{border:2px solid #146b55;background:#eef8f4}
+.sector-card-top{display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin-bottom:4px}
+.sector-card-top strong{font-size:13px;color:#172b28}
+.sector-card-top b{font-size:13px;color:#146b55;white-space:nowrap}
+.sector-card-meta{font-size:11px;color:#5a6e69;display:flex;justify-content:space-between;gap:8px}
+.sector-card .progress-track{height:7px;margin:5px 0 4px}
+.scandisk-search{display:flex;gap:6px;margin-bottom:8px}
+.scandisk-search input{min-height:38px;padding:8px 10px;font-size:14px}
+.scandisk-search button{min-height:38px;padding:8px 12px;font-size:13px;white-space:nowrap}
+
+/* Modo TV */
+body.tv-mode main{max-width:100%;padding:12px 18px}
+body.tv-mode .tv-hide,body.tv-mode footer{display:none!important}
+body.tv-mode header{padding:12px 18px}
+body.tv-mode header h1{font-size:26px}
+body.tv-mode .stat b{font-size:30px}
+body.tv-mode .stat span{font-size:13px}
+body.tv-mode #dashPctLabel{font-size:22px}
+body.tv-mode .progress-track{height:16px}
+body.tv-mode .sector-list{max-height:58vh}
+
 @media(min-width:650px){
   .collector-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
   .collector-grid .wide{grid-column:1/-1}
@@ -112,7 +154,7 @@ footer{font-size:11px;color:#63756f;text-align:center;padding:8px 12px 24px}
   <!-- ======================================================================= -->
   <section id="portalView" class="card wide">
     <h2>Acesso ao Inventário</h2>
-    <p class="hint" style="margin-top:0">As contagens só podem ser enviadas durante uma sessão oficial aberta pelo gestor.</p>
+    <p class="hint" style="margin-top:0">As contagens são acumuladas por Número de Controle (<code>INVENTARIO_ID</code>) e vinculadas à sessão diária aberta pelo gestor.</p>
 
     <div id="portalNotice" class="banner err hidden"></div>
 
@@ -128,7 +170,7 @@ footer{font-size:11px;color:#63756f;text-align:center;padding:8px 12px 24px}
     <div class="portal-grid">
       <button type="button" class="portal-btn is-primary" id="openManagerBtn">
         <strong>🎛️ Iniciar Inventário</strong>
-        <span>Acesso do gestor (e-mail e senha da aba GESTORES) para gerar o código da sessão ou encerrar a coleta.</span>
+        <span>Acesso do gestor para abrir um novo inventário multi-dia, retomar um inventário anterior ou encerrar a sessão do dia.</span>
       </button>
 
       <div id="managerPanel" class="portal-sub hidden">
@@ -137,12 +179,24 @@ footer{font-size:11px;color:#63756f;text-align:center;padding:8px 12px 24px}
           <input id="mgrEmail" type="email" autocomplete="username" placeholder="gestor@exemplo.com">
           <label for="mgrPassword">Senha</label>
           <input id="mgrPassword" type="password" autocomplete="current-password" placeholder="Senha cadastrada na aba GESTORES">
-          <button type="button" class="primary" id="btnStartSession" style="width:100%;margin-top:10px">Autenticar e abrir sessão</button>
+          <button type="button" class="primary" id="btnStartSession" style="width:100%;margin-top:10px">Autenticar gestor</button>
+        </div>
+
+        <div id="managerChoiceBox" class="hidden">
+          <p id="mgrAuthInfo" class="banner info" style="margin-top:0"></p>
+          <button type="button" class="primary" id="btnStartNewInv" style="width:100%">🆕 Iniciar Novo Inventário</button>
+          <div id="resumeInvBlock" style="margin-top:12px;padding-top:10px;border-top:1px solid #d9e5e1">
+            <label for="resumeInvSelect" style="margin-top:0">Ou retomar inventário existente (acumula sessões)</label>
+            <select id="resumeInvSelect"></select>
+            <button type="button" class="secondary" id="btnResumeInv" style="width:100%;margin-top:8px">🔄 Retomar Inventário Selecionado</button>
+          </div>
+          <button type="button" class="secondary btn-sm" id="btnMgrLogoutAuth" style="width:100%;margin-top:10px">Trocar gestor</button>
         </div>
 
         <div id="managerActiveBox" class="hidden">
           <div class="session-code-box">
-            <small>Código da Sessão Ativa</small>
+            <span class="inv-tag" id="mgrInventarioId">INV-2026-01</span>
+            <small>Código da Sessão de Hoje</small>
             <b id="mgrSessionCode">------</b>
           </div>
           <p id="mgrSessionMeta" class="hint" style="text-align:center;margin:4px 0 10px"></p>
@@ -154,7 +208,7 @@ footer{font-size:11px;color:#63756f;text-align:center;padding:8px 12px 24px}
             <button type="button" class="primary" id="btnMgrGoCollect">Ir para Coleta</button>
             <button type="button" class="secondary" id="btnMgrGoDash">Acompanhar</button>
           </div>
-          <button type="button" class="danger" id="btnEndSession" style="width:100%;margin-top:8px">Encerrar Inventário</button>
+          <button type="button" class="danger" id="btnEndSession" style="width:100%;margin-top:8px">Encerrar Sessão do Dia</button>
         </div>
       </div>
 
@@ -171,12 +225,13 @@ footer{font-size:11px;color:#63756f;text-align:center;padding:8px 12px 24px}
 
       <button type="button" class="portal-btn" id="openWatchBtn">
         <strong>📊 Acompanhar</strong>
-        <span>Visualizar indicadores gerais e andamento em tempo real usando o código da sessão ou acesso de gestor.</span>
+        <span>Painel gerencial (ScanDisk + setores) ao vivo ou após encerramento, via Código da Sessão ou INVENTARIO_ID.</span>
       </button>
 
       <div id="watchPanel" class="portal-sub hidden">
-        <label for="watchCode" style="margin-top:0">Código da sessão para acompanhamento</label>
-        <input id="watchCode" maxlength="6" autocapitalize="characters" autocomplete="off" spellcheck="false" placeholder="Ex.: A7K9M2" style="text-transform:uppercase;letter-spacing:.15em;font-weight:700;text-align:center">
+        <label for="watchCode" style="margin-top:0">Código da sessão ou Número do Inventário</label>
+        <input id="watchCode" maxlength="20" autocapitalize="characters" autocomplete="off" spellcheck="false" placeholder="Ex.: A7K9M2 ou INV-2026-01" style="text-transform:uppercase;letter-spacing:.1em;font-weight:700;text-align:center">
+        <p class="hint" style="margin:6px 0 0">Funciona tanto durante a coleta ao vivo quanto para consulta após o encerramento.</p>
         <button type="button" class="primary" id="btnWatchSession" style="width:100%;margin-top:10px">Abrir Painel</button>
       </div>
     </div>
@@ -287,48 +342,101 @@ footer{font-size:11px;color:#63756f;text-align:center;padding:8px 12px 24px}
   </div>
 
   <!-- ======================================================================= -->
-  <!-- PAINEL GERENCIAL ("ACOMPANHAR" — CICLO 1)                               -->
+  <!-- PAINEL GERENCIAL ("ACOMPANHAR" — CICLO 2: SCANDISK + SETORES + MODO TV) -->
   <!-- ======================================================================= -->
   <section id="dashboardView" class="card wide hidden">
     <div class="session-bar" style="margin-bottom:10px">
-      <h2 style="margin:0">Painel de Acompanhamento</h2>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+        <h2 style="margin:0">Painel de Acompanhamento</h2>
+        <span id="dashLiveBadge" class="pill">Carregando...</span>
+      </div>
       <div class="session-bar-actions">
-        <button type="button" class="primary btn-sm" id="btnRefreshDash">Atualizar</button>
-        <button type="button" class="secondary btn-sm hidden" id="btnDashToCollect">Coletar</button>
-        <button type="button" class="secondary btn-sm" id="btnDashToPortal">Portal</button>
+        <button type="button" class="secondary btn-sm" id="btnTvMode">📺 Modo TV</button>
+        <button type="button" class="primary btn-sm tv-hide" id="btnRefreshDash">Atualizar</button>
+        <button type="button" class="secondary btn-sm tv-hide hidden" id="btnDashToCollect">Coletar</button>
+        <button type="button" class="secondary btn-sm tv-hide" id="btnDashToPortal">Portal</button>
       </div>
     </div>
 
-    <div id="dashSessionInfo" class="banner info">Carregando indicadores da sessão...</div>
+    <div id="dashSessionInfo" class="banner info">Carregando indicadores do inventário...</div>
 
-    <div>
-      <div style="display:flex;justify-content:space-between;font-size:12px;font-weight:700">
-        <span>Progresso Geral do Inventário</span>
-        <span id="dashPctLabel">0%</span>
+    <div class="dash-layout">
+      <!-- Coluna Esquerda: KPIs Gerais + Cartões por Setor -->
+      <div class="dash-left">
+        <div class="dash-subcard">
+          <div style="display:flex;justify-content:space-between;font-size:12px;font-weight:700;align-items:center">
+            <span>Progresso Geral do Inventário</span>
+            <span id="dashPctLabel">0%</span>
+          </div>
+          <div class="progress-track"><div id="dashProgressFill" class="progress-fill"></div></div>
+          <div class="stats" style="margin-top:8px">
+            <div class="stat"><b id="dashTotalBase">—</b><span>Total na base</span></div>
+            <div class="stat"><b id="dashCounted">0</b><span>Localizados</span></div>
+            <div class="stat"><b id="dashDivergente">0</b><span>Divergências</span></div>
+            <div class="stat"><b id="dashMissing">0</b><span>Não localizados</span></div>
+            <div class="stat"><b id="dashPending">—</b><span>Pendentes</span></div>
+            <div class="stat"><b id="dashSessionConfs">0</b><span>Leituras válidas</span></div>
+            <div class="stat"><b id="dashActiveWorkers">0</b><span>Coletores</span></div>
+            <div class="stat"><b id="dashConferido">0</b><span>Conferidos OK</span></div>
+          </div>
+        </div>
+
+        <div class="dash-subcard">
+          <div class="session-bar" style="margin-bottom:8px">
+            <h2 style="margin:0;font-size:15px">Setores (<span id="sectorCountLabel">0</span>)</h2>
+            <span class="hint tv-hide">Toque em um setor para dar zoom no ScanDisk</span>
+          </div>
+          <div class="sector-controls tv-hide">
+            <select id="sectorSort">
+              <option value="pct_asc">Menor % concluído</option>
+              <option value="pending_desc">Mais pendentes</option>
+              <option value="pct_desc">Maior % concluído</option>
+              <option value="alpha">Ordem alfabética (A–Z)</option>
+            </select>
+            <input id="sectorFilterInput" placeholder="Filtrar setor...">
+          </div>
+          <div id="sectorCards" class="sector-list">
+            <p class="hint">Carregando setores...</p>
+          </div>
+        </div>
       </div>
-      <div class="progress-track"><div id="dashProgressFill" class="progress-fill"></div></div>
-    </div>
 
-    <div class="stats" style="margin-top:10px">
-      <div class="stat"><b id="dashTotalBase">—</b><span>Total na base</span></div>
-      <div class="stat"><b id="dashCounted">0</b><span>Contados</span></div>
-      <div class="stat"><b id="dashDivergente">0</b><span>Divergências</span></div>
-      <div class="stat"><b id="dashMissing">0</b><span>Não localizados</span></div>
-      <div class="stat"><b id="dashPending">—</b><span>Pendentes</span></div>
-      <div class="stat"><b id="dashSessionConfs">0</b><span>Leituras na sessão</span></div>
-      <div class="stat"><b id="dashActiveWorkers">0</b><span>Coletores ativos</span></div>
-      <div class="stat"><b id="dashConferido">0</b><span>Conferidos OK</span></div>
-    </div>
+      <!-- Coluna Direita: Matriz ScanDisk + Últimas Leituras -->
+      <div class="dash-right">
+        <div class="dash-subcard">
+          <div class="session-bar" style="margin-bottom:6px">
+            <h2 id="scandiskTitle" style="margin:0;font-size:15px">Matriz ScanDisk — Todos os setores (12.181 bens)</h2>
+            <button type="button" class="secondary btn-sm hidden" id="btnClearSectorFilter">Ver todos</button>
+          </div>
 
-    <div class="banner info" style="margin-top:12px;margin-bottom:8px">
-      <strong>Área reservada (Ciclo 2):</strong> Matriz detalhada estilo ScanDisk por setores e localidades será incorporada nesta tela na próxima etapa.
-    </div>
+          <div class="legend-bar">
+            <button type="button" class="leg-btn active" data-status-filter="all">Todos (<span id="legAll">0</span>)</button>
+            <button type="button" class="leg-btn" data-status-filter="pending"><span class="swatch" style="background:#dc2626"></span>Pendentes (<span id="legPending">0</span>)</button>
+            <button type="button" class="leg-btn" data-status-filter="found"><span class="swatch" style="background:#16a34a"></span>Localizados (<span id="legFound">0</span>)</button>
+            <button type="button" class="leg-btn" data-status-filter="missing"><span class="swatch" style="background:#d97706"></span>Não loc. (<span id="legMissing">0</span>)</button>
+          </div>
 
-    <h2 style="margin-top:14px">Últimas leituras registradas na planilha</h2>
-    <div id="dashRecent" class="hint">Carregando...</div>
+          <div class="scandisk-search tv-hide">
+            <input id="scandiskFind" placeholder="Localizar plaqueta ou código na matriz (ex.: 151003)">
+            <button type="button" class="secondary" id="btnScandiskFind">Achar bloco</button>
+          </div>
+
+          <div id="scandiskWrap" class="scandisk-wrap">
+            <canvas id="scandiskCanvas"></canvas>
+          </div>
+
+          <div id="scandiskDetail" class="asset hidden" style="margin-top:8px"></div>
+        </div>
+
+        <div class="dash-subcard tv-hide">
+          <h2 style="margin:0 0 8px;font-size:15px">Últimas leituras registradas neste inventário</h2>
+          <div id="dashRecent" class="hint">Carregando...</div>
+        </div>
+      </div>
+    </div>
   </section>
 </main>
-<footer>Aplicativo PWA offline · Sessões controladas com captura GPS e sincronização em lote para Google Planilhas.</footer>
+<footer>Aplicativo PWA offline · Inventários multi-dia com ScanDisk, GPS e sincronização para Google Planilhas.</footer>
 <div id="toast" role="status" aria-live="polite"></div>
 <script src="./zxing.min.js"></script>
 <script src="./app.js"></script>

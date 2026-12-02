@@ -121,6 +121,7 @@ async function loadCatalog() {
   $('headerSub').textContent = `Base cadastrada: ${BASE.length.toLocaleString('pt-BR')} bens · PWA offline com sincronização`;
   $('lookup').textContent = 'Localizar patrimônio';
   $('lookup').disabled = false;
+  DashboardRenderer.onCatalogReady();
   await refresh();
 }
 
@@ -297,6 +298,7 @@ const StorageAdapter = (() => {
       datetime: dateNow(),
       deviceId: DEVICE_ID,
       sessionCode: target.sessionCode || SessionManager.getCode() || '',
+      inventarioId: target.inventarioId || SessionManager.getInventarioId() || '',
       latitude: target.latitude ?? '',
       longitude: target.longitude ?? '',
       gpsAccuracy: target.gpsAccuracy ?? ''
@@ -340,6 +342,7 @@ const StorageAdapter = (() => {
         datetime: String(raw.datetime || dateNow()),
         deviceId: String(raw.deviceId || DEVICE_ID),
         sessionCode: String(raw.sessionCode || SessionManager.getCode() || ''),
+        inventarioId: String(raw.inventarioId || SessionManager.getInventarioId() || ''),
         latitude: raw.latitude ?? '',
         longitude: raw.longitude ?? '',
         gpsAccuracy: raw.gpsAccuracy ?? ''
@@ -514,19 +517,455 @@ const GpsService = (() => {
 })();
 
 // ============================================================================
-// Gestão de Sessão Controlada, Portal de 3 Botões e Painel ("Acompanhar")
+// Renderizador do Painel Gerencial (Cartões por Setor + ScanDisk <canvas> + TV)
+// ============================================================================
+const DashboardRenderer = (() => {
+  let catalogSorted = [];
+  let lastApiData = null;
+  let foundSet = new Set();
+  let divergentSet = new Set();
+  let missingSet = new Set();
+
+  let selectedSector = '';
+  let statusFilter = 'all'; // all | pending | found | missing
+  let sectorSort = 'pct_asc';
+  let sectorSearch = '';
+  let selectedCodigo = '';
+  let renderedItems = [];
+  let gridLayout = { cols: 1, cell: 8, gap: 2, pad: 4 };
+  let isTvMode = false;
+
+  function onCatalogReady() {
+    catalogSorted = [...BASE].sort((a, b) => {
+      const sCmp = a.SETOR.localeCompare(b.SETOR, 'pt-BR');
+      if (sCmp !== 0) return sCmp;
+      return a.PLAQUETA.localeCompare(b.PLAQUETA, 'pt-BR');
+    });
+    if (lastApiData) renderAll();
+  }
+
+  function getItemStatus(codStr) {
+    if (foundSet.has(codStr)) return 'found';
+    if (divergentSet.has(codStr)) return 'divergent';
+    if (missingSet.has(codStr)) return 'missing';
+    return 'pending';
+  }
+
+  function getStatusText(st) {
+    if (st === 'found') return 'Conferido';
+    if (st === 'divergent') return 'Com divergência';
+    if (st === 'missing') return 'Não localizado';
+    return 'Pendente';
+  }
+
+  function getStatusPillClass(st) {
+    if (st === 'found') return 'ok';
+    if (st === 'divergent' || st === 'missing') return 'warn';
+    return 'err';
+  }
+
+  function applyData(apiData) {
+    lastApiData = apiData;
+    foundSet = new Set((apiData.foundCodes || []).map((x) => String(x)));
+    divergentSet = new Set((apiData.divergentCodes || []).map((x) => String(x)));
+    missingSet = new Set((apiData.missingCodes || []).map((x) => String(x)));
+    renderAll();
+  }
+
+  function renderAll() {
+    if (!lastApiData) return;
+    const inv = lastApiData.inventory || {};
+    const t = lastApiData.totals || {};
+
+    const liveBadge = $('dashLiveBadge');
+    if (inv.isActive) {
+      liveBadge.textContent = '🟢 Ao vivo · 20s';
+      liveBadge.className = 'pill ok';
+    } else {
+      liveBadge.textContent = '🔒 Sessão Encerrada / Consulta';
+      liveBadge.className = 'pill warn';
+    }
+
+    const invLabel = inv.inventarioId ? `${inv.inventarioId} · ` : '';
+    const sessInfo = inv.sessionCode ? `Sessão: ${inv.sessionCode}` : '';
+    const countInfo = inv.sessionsCount > 1 ? ` · ${inv.sessionsCount} sessões acumuladas` : '';
+    const timeInfo = inv.isActive
+      ? `Atualizado: ${lastApiData.serverTime || ''}`
+      : `Encerrada em: ${inv.endedAt || '—'}`;
+    $('dashSessionInfo').className = inv.isActive ? 'banner info' : 'banner warn';
+    $('dashSessionInfo').textContent = `${invLabel}${sessInfo}${countInfo} · Gestor: ${inv.managerName || '—'} · ${timeInfo}`;
+
+    const pct = Number(t.pctConcluido || 0);
+    $('dashPctLabel').textContent = `${pct.toLocaleString('pt-BR')}%`;
+    $('dashProgressFill').style.width = `${Math.min(100, Math.max(0, pct))}%`;
+    $('dashTotalBase').textContent = Number(t.totalBase || BASE.length || 0).toLocaleString('pt-BR');
+    $('dashCounted').textContent = Number(t.totalCounted || 0).toLocaleString('pt-BR');
+    $('dashDivergente').textContent = Number(t.totalDivergente || 0).toLocaleString('pt-BR');
+    $('dashMissing').textContent = Number(t.totalMissing || 0).toLocaleString('pt-BR');
+    $('dashPending').textContent = Number(t.totalPending || 0).toLocaleString('pt-BR');
+    $('dashSessionConfs').textContent = Number(t.totalEvents || 0).toLocaleString('pt-BR');
+    $('dashActiveWorkers').textContent = Number(t.activeWorkers || 0).toLocaleString('pt-BR');
+    $('dashConferido').textContent = Number(t.totalConferido || 0).toLocaleString('pt-BR');
+
+    const rec = Array.isArray(lastApiData.recentActivity) ? lastApiData.recentActivity : [];
+    $('dashRecent').innerHTML = rec.length ? rec.map((x) => `<div class="asset">
+      <strong>${safe(x.plaqueta)} · ${safe(x.bem)}</strong>
+      <small>${safe(x.status)} · ${safe(x.foundSector)} · ${safe(x.foundLocality)} · ${safe(x.worker || '—')} · ${safe(x.datetime)}</small>
+    </div>`).join('') : 'Nenhuma conferência registrada neste inventário.';
+
+    renderSectors();
+    renderCanvas();
+    if (selectedCodigo) showAssetDetailByCodigo(selectedCodigo, false);
+  }
+
+  function renderSectors() {
+    if (!catalogSorted.length) return;
+    const map = new Map();
+    for (const a of catalogSorted) {
+      const s = a.SETOR || 'SEM SETOR';
+      if (!map.has(s)) map.set(s, { setor: s, total: 0, found: 0, missing: 0, pending: 0 });
+      const stObj = map.get(s);
+      stObj.total++;
+      const st = getItemStatus(String(a.CODIGO));
+      if (st === 'found' || st === 'divergent') stObj.found++;
+      else if (st === 'missing') stObj.missing++;
+      else stObj.pending++;
+    }
+
+    let list = [...map.values()].map((s) => {
+      const done = s.found + s.missing;
+      const pct = s.total > 0 ? (done / s.total) * 100 : 0;
+      return { ...s, done, pct };
+    });
+
+    const q = sectorSearch.trim().toLocaleLowerCase('pt-BR');
+    if (q) {
+      list = list.filter((s) => s.setor.toLocaleLowerCase('pt-BR').includes(q));
+    }
+
+    list.sort((a, b) => {
+      if (sectorSort === 'pending_desc') return (b.pending - a.pending) || a.setor.localeCompare(b.setor, 'pt-BR');
+      if (sectorSort === 'pct_desc') return (b.pct - a.pct) || a.setor.localeCompare(b.setor, 'pt-BR');
+      if (sectorSort === 'alpha') return a.setor.localeCompare(b.setor, 'pt-BR');
+      return (a.pct - b.pct) || (b.pending - a.pending) || a.setor.localeCompare(b.setor, 'pt-BR');
+    });
+
+    $('sectorCountLabel').textContent = String(list.length);
+    const container = $('sectorCards');
+    if (!list.length) {
+      container.innerHTML = '<p class="hint">Nenhum setor encontrado.</p>';
+      return;
+    }
+
+    container.innerHTML = list.map((s) => {
+      const isActive = selectedSector === s.setor;
+      const pctStr = s.pct.toFixed(1).replace('.', ',');
+      return `<button type="button" class="sector-card ${isActive ? 'active' : ''}" data-sector-card="${safe(s.setor)}">
+        <div class="sector-card-top">
+          <strong>${safe(s.setor)}</strong>
+          <b>${pctStr}%</b>
+        </div>
+        <div class="progress-track"><div class="progress-fill" style="width:${Math.min(100, s.pct).toFixed(1)}%"></div></div>
+        <div class="sector-card-meta">
+          <span>Localizados: ${s.found}${s.missing ? ` · Não loc.: ${s.missing}` : ''}</span>
+          <span>Pendentes: ${s.pending} / ${s.total}</span>
+        </div>
+      </button>`;
+    }).join('');
+
+    container.querySelectorAll('[data-sector-card]').forEach((btn) => {
+      btn.onclick = () => {
+        const name = btn.dataset.sectorCard;
+        selectedSector = (selectedSector === name) ? '' : name;
+        renderSectors();
+        renderCanvas();
+      };
+    });
+  }
+
+  function renderCanvas() {
+    const canvas = $('scandiskCanvas');
+    const wrap = $('scandiskWrap');
+    if (!canvas || !wrap || !catalogSorted.length) return;
+
+    const sectorItems = selectedSector
+      ? catalogSorted.filter((a) => (a.SETOR || 'SEM SETOR') === selectedSector)
+      : catalogSorted;
+
+    let cntPending = 0, cntFound = 0, cntMissing = 0;
+    for (const a of sectorItems) {
+      const st = getItemStatus(String(a.CODIGO));
+      if (st === 'found' || st === 'divergent') cntFound++;
+      else if (st === 'missing') cntMissing++;
+      else cntPending++;
+    }
+
+    $('legAll').textContent = sectorItems.length.toLocaleString('pt-BR');
+    $('legPending').textContent = cntPending.toLocaleString('pt-BR');
+    $('legFound').textContent = cntFound.toLocaleString('pt-BR');
+    $('legMissing').textContent = cntMissing.toLocaleString('pt-BR');
+
+    $('scandiskTitle').textContent = selectedSector
+      ? `Matriz ScanDisk — ${selectedSector} (${sectorItems.length.toLocaleString('pt-BR')} bens)`
+      : `Matriz ScanDisk — Todos os setores (${sectorItems.length.toLocaleString('pt-BR')} bens)`;
+    $('btnClearSectorFilter').classList.toggle('hidden', !selectedSector);
+
+    renderedItems = sectorItems.filter((a) => {
+      if (statusFilter === 'all') return true;
+      const st = getItemStatus(String(a.CODIGO));
+      if (statusFilter === 'found') return st === 'found' || st === 'divergent';
+      if (statusFilter === 'missing') return st === 'missing';
+      return st === 'pending';
+    });
+
+    document.querySelectorAll('[data-status-filter]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.statusFilter === statusFilter);
+    });
+
+    const width = Math.max(240, wrap.clientWidth - 16);
+    const n = renderedItems.length;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+
+    if (n === 0) {
+      canvas.style.width = `${width}px`;
+      canvas.style.height = '90px';
+      canvas.width = Math.round(width * dpr);
+      canvas.height = Math.round(90 * dpr);
+      const ctx = canvas.getContext('2d');
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.fillStyle = '#0e1b18';
+      ctx.fillRect(0, 0, width, 90);
+      ctx.fillStyle = '#9bb3ac';
+      ctx.font = '13px system-ui,sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('Nenhum bem neste filtro.', width / 2, 50);
+      return;
+    }
+
+    const pad = 4;
+    const innerW = width - pad * 2;
+    let gap = n > 3000 ? 1 : 2;
+    let cell;
+    if (n > 6000) {
+      cell = width >= 680 ? 5 : 3;
+    } else if (n > 1500) {
+      cell = width >= 680 ? 7 : 5;
+    } else if (n > 300) {
+      cell = width >= 680 ? 11 : 8;
+    } else {
+      cell = width >= 680 ? 16 : 12;
+    }
+
+    const step = cell + gap;
+    const cols = Math.max(1, Math.floor((innerW + gap) / step));
+    const rows = Math.ceil(n / cols);
+    const height = Math.max(60, pad * 2 + rows * step - gap);
+    gridLayout = { cols, cell, gap, pad };
+
+    canvas.style.width = `${width}px`;
+    canvas.style.height = `${height}px`;
+    canvas.width = Math.round(width * dpr);
+    canvas.height = Math.round(height * dpr);
+
+    const ctx = canvas.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = '#0e1b18';
+    ctx.fillRect(0, 0, width, height);
+
+    let selectedIdx = -1;
+    for (let i = 0; i < n; i++) {
+      const a = renderedItems[i];
+      const codStr = String(a.CODIGO);
+      const st = getItemStatus(codStr);
+      const col = i % cols;
+      const row = Math.floor(i / cols);
+      const x = pad + col * step;
+      const y = pad + row * step;
+
+      if (st === 'found' || st === 'divergent') ctx.fillStyle = '#16a34a';
+      else if (st === 'missing') ctx.fillStyle = '#d97706';
+      else ctx.fillStyle = '#dc2626';
+
+      ctx.fillRect(x, y, cell, cell);
+      if (selectedCodigo && codStr === selectedCodigo) selectedIdx = i;
+    }
+
+    if (selectedIdx >= 0) {
+      const col = selectedIdx % cols;
+      const row = Math.floor(selectedIdx / cols);
+      const x = pad + col * step;
+      const y = pad + row * step;
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(Math.max(1, x - 2), Math.max(1, y - 2), cell + 4, cell + 4);
+    }
+  }
+
+  function showAssetDetailByCodigo(codStr, scrollIntoView = false) {
+    const item = catalogSorted.find((a) => String(a.CODIGO) === String(codStr));
+    const box = $('scandiskDetail');
+    if (!item) {
+      box.classList.add('hidden');
+      return;
+    }
+    const st = getItemStatus(String(item.CODIGO));
+    box.innerHTML = `
+      <div class="asset-head">
+        <div>
+          <span class="pill ${getStatusPillClass(st)}" style="margin-bottom:5px">${safe(getStatusText(st))}</span>
+          <strong>${safe(item.BEM)}</strong>
+          <small>PLAQUETA: ${safe(item.PLAQUETA)} · CÓDIGO: ${safe(item.CODIGO)}</small>
+          <small>SETOR: ${safe(item.SETOR)} · LOCALIDADE: ${safe(item.LOCALIDADE)}</small>
+        </div>
+        <button type="button" class="secondary btn-sm" id="btnCloseMatrixDetail">Fechar</button>
+      </div>`;
+    box.classList.remove('hidden');
+    const closeBtn = $('btnCloseMatrixDetail');
+    if (closeBtn) {
+      closeBtn.onclick = () => {
+        selectedCodigo = '';
+        box.classList.add('hidden');
+        renderCanvas();
+      };
+    }
+    if (scrollIntoView) {
+      box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  }
+
+  function handleCanvasTap(ev) {
+    const canvas = $('scandiskCanvas');
+    if (!canvas || !renderedItems.length) return;
+    const rect = canvas.getBoundingClientRect();
+    const x = ev.clientX - rect.left;
+    const y = ev.clientY - rect.top;
+    const { cols, cell, gap, pad } = gridLayout;
+    const step = cell + gap;
+    const col = Math.floor((x - pad) / step);
+    const row = Math.floor((y - pad) / step);
+    if (col < 0 || col >= cols || row < 0) return;
+    const idx = row * cols + col;
+    if (idx < 0 || idx >= renderedItems.length) return;
+
+    const item = renderedItems[idx];
+    selectedCodigo = String(item.CODIGO);
+    renderCanvas();
+    showAssetDetailByCodigo(selectedCodigo, true);
+  }
+
+  function findInMatrix(rawQuery) {
+    const q = String(rawQuery || '').trim();
+    if (!q) return toast('Digite a plaqueta ou código do bem para localizar na matriz.');
+    let target = null;
+    const { matches } = findAssetsByCode(q);
+    if (matches.length > 0) {
+      target = matches[0];
+    } else {
+      const qLow = q.toLocaleLowerCase('pt-BR');
+      target = catalogSorted.find((a) =>
+        String(a.CODIGO) === q || a.PLAQUETA.toLocaleLowerCase('pt-BR').includes(qLow)
+      );
+    }
+    if (!target) return toast('Patrimônio não encontrado na base.');
+
+    selectedCodigo = String(target.CODIGO);
+    if (selectedSector && target.SETOR !== selectedSector) selectedSector = target.SETOR;
+    statusFilter = 'all';
+    renderSectors();
+    renderCanvas();
+    showAssetDetailByCodigo(selectedCodigo, true);
+  }
+
+  function setSectorSort(val) {
+    sectorSort = val;
+    renderSectors();
+  }
+
+  function setSectorSearch(val) {
+    sectorSearch = val;
+    renderSectors();
+  }
+
+  function setStatusFilter(val) {
+    statusFilter = val;
+    renderCanvas();
+  }
+
+  function clearSectorFilter() {
+    selectedSector = '';
+    renderSectors();
+    renderCanvas();
+  }
+
+  function syncTvButton() {
+    $('btnTvMode').textContent = isTvMode ? '📺 Sair do Modo TV' : '📺 Modo TV';
+    document.body.classList.toggle('tv-mode', isTvMode);
+  }
+
+  function exitTvMode() {
+    if (!isTvMode) return;
+    isTvMode = false;
+    syncTvButton();
+    if (document.fullscreenElement && document.exitFullscreen) {
+      document.exitFullscreen().catch(() => {});
+    }
+  }
+
+  async function toggleTvMode() {
+    isTvMode = !isTvMode;
+    syncTvButton();
+    if (isTvMode) {
+      if (document.documentElement.requestFullscreen) {
+        try { await document.documentElement.requestFullscreen(); } catch {}
+      }
+    } else if (document.fullscreenElement && document.exitFullscreen) {
+      try { await document.exitFullscreen(); } catch {}
+    }
+    requestAnimationFrame(() => renderCanvas());
+  }
+
+  function onFullscreenChange() {
+    if (!document.fullscreenElement && isTvMode) {
+      // Keep layout responsive if user exited OS fullscreen via ESC
+      isTvMode = false;
+      syncTvButton();
+    }
+    requestAnimationFrame(() => renderCanvas());
+  }
+
+  return {
+    onCatalogReady,
+    applyData,
+    renderCanvas,
+    handleCanvasTap,
+    findInMatrix,
+    setSectorSort,
+    setSectorSearch,
+    setStatusFilter,
+    clearSectorFilter,
+    toggleTvMode,
+    exitTvMode,
+    onFullscreenChange
+  };
+})();
+
+// ============================================================================
+// Gestão de Sessão Multi-Dia, Portal de 3 Botões e Polling Silencioso
 // ============================================================================
 const SessionManager = (() => {
   let state = loadState();
+  let pendingAuth = null; // { authToken, manager, inventories }
   let currentView = 'portal';
   let checkTimer = null;
+  let dashPollTimer = null;
+  let lastDashIsActive = false;
 
   function loadState() {
     try {
       const raw = localStorage.getItem(AUTH_KEY);
       if (!raw) return null;
       const s = JSON.parse(raw);
-      return s && s.sessionCode ? s : null;
+      return s && (s.sessionCode || s.queryCode) ? s : null;
     } catch {
       return null;
     }
@@ -545,6 +984,10 @@ const SessionManager = (() => {
     return state?.sessionCode || '';
   }
 
+  function getInventarioId() {
+    return state?.inventarioId || '';
+  }
+
   function isManager() {
     return Boolean(state && state.role === 'manager' && state.managerToken);
   }
@@ -559,16 +1002,18 @@ const SessionManager = (() => {
 
   function syncSessionUI() {
     const code = getCode();
+    const invId = getInventarioId();
     const headerBadge = $('sessionBadge');
     const activePill = $('activeSessionPill');
     const endBtn = $('btnCollectorEnd');
     const dashCollect = $('btnDashToCollect');
 
-    if (code) {
-      headerBadge.textContent = `Sessão: ${code}`;
+    if (code || invId) {
+      const badgeLabel = invId && code ? `${invId} · ${code}` : (code || invId);
+      headerBadge.textContent = badgeLabel;
       headerBadge.className = 'hbadge ok';
       headerBadge.classList.remove('hidden');
-      activePill.textContent = `Sessão ativa: ${code}`;
+      activePill.textContent = invId ? `Sessão: ${invId} (${code})` : `Sessão ativa: ${code}`;
     } else {
       headerBadge.classList.add('hidden');
       activePill.textContent = 'Sessão ativa: —';
@@ -577,12 +1022,20 @@ const SessionManager = (() => {
     if (isManager()) {
       endBtn.classList.remove('hidden');
       $('managerLoginForm').classList.add('hidden');
+      $('managerChoiceBox').classList.add('hidden');
       $('managerActiveBox').classList.remove('hidden');
+      $('mgrInventarioId').textContent = invId || 'SEM INV_ID';
       $('mgrSessionCode').textContent = code;
       $('mgrSessionMeta').textContent = `Gestor: ${state.managerName || state.managerEmail || '—'} · Iniciada em ${state.startedAt || '—'}`;
+    } else if (pendingAuth) {
+      endBtn.classList.add('hidden');
+      $('managerLoginForm').classList.add('hidden');
+      $('managerActiveBox').classList.add('hidden');
+      $('managerChoiceBox').classList.remove('hidden');
     } else {
       endBtn.classList.add('hidden');
       $('managerLoginForm').classList.remove('hidden');
+      $('managerChoiceBox').classList.add('hidden');
       $('managerActiveBox').classList.add('hidden');
     }
 
@@ -597,7 +1050,7 @@ const SessionManager = (() => {
     const all = await StorageAdapter.getAll();
     const pending = all.filter((x) => x.syncStatus === 'pending' && !(x.action === 'REGISTRO' && x.voided));
     const box = $('offlineRescueBox');
-    if (pending.length > 0 && !state) {
+    if (pending.length > 0 && (!state || state.role === 'viewer')) {
       $('offlineRescueText').textContent = `Há ${pending.length} registro(s) salvo(s) neste aparelho pendente(s) de envio. Exporte o CSV ou JSON antes de limpar os dados:`;
       box.classList.remove('hidden');
     } else {
@@ -605,15 +1058,38 @@ const SessionManager = (() => {
     }
   }
 
+  function stopDashPolling() {
+    if (dashPollTimer) {
+      clearInterval(dashPollTimer);
+      dashPollTimer = null;
+    }
+  }
+
+  function startDashPolling() {
+    stopDashPolling();
+    if (currentView !== 'dashboard' || !lastDashIsActive) return;
+    dashPollTimer = setInterval(() => {
+      if (currentView === 'dashboard' && navigator.onLine && !document.hidden && lastDashIsActive) {
+        loadDashboard({ silent: true });
+      }
+    }, 20000);
+  }
+
   function showView(view) {
     currentView = view;
     if (view !== 'collector') stopCamera();
+    if (view !== 'dashboard') {
+      stopDashPolling();
+      DashboardRenderer.exitTvMode();
+    }
+    document.body.classList.toggle('dash-wide', view === 'dashboard');
     $('portalView').classList.toggle('hidden', view !== 'portal');
     $('collectorView').classList.toggle('hidden', view !== 'collector');
     $('dashboardView').classList.toggle('hidden', view !== 'dashboard');
 
     if (view === 'collector') GpsService.warmUp();
     if (view === 'portal') updateOfflineRescueBox().catch(() => {});
+    if (view === 'dashboard') requestAnimationFrame(() => DashboardRenderer.renderCanvas());
   }
 
   function clearNotice() {
@@ -635,52 +1111,123 @@ const SessionManager = (() => {
     toast(msg, 4800);
   }
 
-  async function startSession() {
+  function renderManagerChoices(authData) {
+    pendingAuth = {
+      authToken: authData.authToken,
+      manager: authData.manager,
+      inventories: authData.inventories || []
+    };
+    $('mgrAuthInfo').textContent = `Gestor autenticado: ${authData.manager.nome} (${authData.manager.email})`;
+    const sel = $('resumeInvSelect');
+    const invs = pendingAuth.inventories;
+    if (invs.length > 0) {
+      sel.innerHTML = invs.map((x) =>
+        `<option value="${safe(x.inventarioId)}">${safe(x.inventarioId)} · ${x.sessionsCount} sessão(ões) · último dia ${safe(x.lastStartedAt || '—')}</option>`
+      ).join('');
+      $('resumeInvBlock').classList.remove('hidden');
+    } else {
+      sel.innerHTML = '';
+      $('resumeInvBlock').classList.add('hidden');
+    }
+    syncSessionUI();
+  }
+
+  async function authenticateManager() {
     clearNotice();
     const email = $('mgrEmail').value.trim();
     const password = $('mgrPassword').value;
     if (!email || !password) return toast('Informe o e-mail e a senha do gestor.');
-    if (!navigator.onLine) return toast('É necessário estar online para autenticar o gestor e abrir a sessão.');
+    if (!navigator.onLine) return toast('É necessário estar online para autenticar o gestor.');
 
     const btn = $('btnStartSession');
     btn.disabled = true;
     btn.textContent = 'Autenticando...';
     try {
-      const data = await postApi('startSession', { email, password });
+      const data = await postApi('authManager', { email, password });
       if (!data.ok) {
-        if (data.code === 'NO_MANAGERS') {
-          alert(data.error);
-        }
-        toast(data.error || 'Não foi possível abrir a sessão.', 4800);
+        if (data.code === 'NO_MANAGERS') alert(data.error);
+        toast(data.error || 'Falha na autenticação do gestor.', 4800);
         return;
       }
       $('mgrPassword').value = '';
+      $('managerPanel').classList.remove('hidden');
+
+      if (data.activeSession && data.activeSession.sessionCode) {
+        pendingAuth = null;
+        saveState({
+          role: 'manager',
+          inventarioId: data.activeSession.inventarioId || '',
+          sessionCode: data.activeSession.sessionCode,
+          managerName: data.activeSession.managerName,
+          managerEmail: data.activeSession.managerEmail,
+          managerToken: data.activeSession.managerToken,
+          startedAt: data.activeSession.startedAt
+        });
+        toast(`Sessão já estava ativa (${data.activeSession.sessionCode}) e foi vinculada ao seu acesso.`);
+        return;
+      }
+
+      renderManagerChoices(data);
+    } catch (err) {
+      toast(`Falha ao autenticar: ${err?.message || 'erro de conexão'}`, 4500);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Autenticar gestor';
+    }
+  }
+
+  async function createOrResumeSession(mode) {
+    if (!pendingAuth || !pendingAuth.authToken) return;
+    if (!navigator.onLine) return toast('Conecte-se à internet para iniciar a sessão.');
+    const inventarioId = mode === 'resume' ? $('resumeInvSelect').value : '';
+    if (mode === 'resume' && !inventarioId) return toast('Selecione um inventário para retomar.');
+
+    const btnNew = $('btnStartNewInv');
+    const btnRes = $('btnResumeInv');
+    btnNew.disabled = true;
+    btnRes.disabled = true;
+    try {
+      const data = await postApi('startSession', {
+        authToken: pendingAuth.authToken,
+        mode,
+        inventarioId
+      });
+      if (!data.ok) {
+        toast(data.error || 'Não foi possível iniciar a sessão.', 4800);
+        return;
+      }
+      pendingAuth = null;
       saveState({
         role: 'manager',
+        inventarioId: data.inventarioId || '',
         sessionCode: data.sessionCode,
         managerName: data.managerName,
         managerEmail: data.managerEmail,
         managerToken: data.managerToken,
         startedAt: data.startedAt
       });
-      $('managerPanel').classList.remove('hidden');
       if (data.alreadyActive) {
-        toast(`Sessão já estava ativa (${data.sessionCode}) e foi vinculada ao seu acesso.`);
+        toast(`Sessão já estava ativa (${data.sessionCode}) e foi vinculada.`);
       } else {
-        toast(`Sessão iniciada! Código: ${data.sessionCode}`);
+        toast(`Sessão iniciada: ${data.inventarioId} · Código ${data.sessionCode}`);
       }
     } catch (err) {
-      toast(`Falha ao iniciar sessão: ${err?.message || 'erro de conexão'}`, 4500);
+      toast(`Erro ao abrir sessão: ${err?.message || 'falha de rede'}`, 4500);
     } finally {
-      btn.disabled = false;
-      btn.textContent = 'Autenticar e abrir sessão';
+      btnNew.disabled = false;
+      btnRes.disabled = false;
     }
+  }
+
+  function logoutPendingAuth() {
+    pendingAuth = null;
+    syncSessionUI();
   }
 
   async function endSession() {
     if (!state || !isManager()) return;
     if (!navigator.onLine) return toast('Conecte-se à internet para encerrar a sessão na planilha.');
-    if (!confirm(`Confirma encerrar a sessão ${state.sessionCode}? Todos os celulares serão bloqueados para novos envios.`)) return;
+    if (!confirm(`Confirma encerrar a sessão do dia ${state.sessionCode} (${state.inventarioId || 'atual'})? Os participantes serão desconectados, mas o inventário poderá ser retomado depois.`)) return;
 
     const btn = $('btnEndSession');
     const cBtn = $('btnCollectorEnd');
@@ -690,9 +1237,10 @@ const SessionManager = (() => {
       await SyncManager.syncPending(false);
       const data = await postApi('endSession', { managerToken: state.managerToken });
       if (!data.ok) return toast(data.error || 'Não foi possível encerrar a sessão.');
+      pendingAuth = null;
       saveState(null);
       showView('portal');
-      toast(`Sessão ${data.sessionCode || ''} encerrada com sucesso.`, 4200);
+      toast(`Sessão ${data.sessionCode || ''} encerrada. Inventário ${data.inventarioId || ''} preservado para retomada ou consulta.`, 5000);
     } catch (err) {
       toast(`Erro ao encerrar sessão: ${err?.message || 'falha de rede'}`);
     } finally {
@@ -718,6 +1266,7 @@ const SessionManager = (() => {
       }
       saveState({
         role: 'participant',
+        inventarioId: data.inventarioId || '',
         sessionCode: data.sessionCode,
         managerName: data.managerName || '',
         managerEmail: '',
@@ -725,7 +1274,7 @@ const SessionManager = (() => {
         startedAt: data.startedAt || ''
       });
       showView('collector');
-      toast(`Conectado à sessão ${data.sessionCode}!`);
+      toast(`Conectado: ${data.inventarioId ? data.inventarioId + ' · ' : ''}Sessão ${data.sessionCode}!`);
       SyncManager.syncPending(false);
     } catch (err) {
       toast(`Erro ao validar sessão: ${err?.message || 'falha de rede'}`, 4500);
@@ -735,85 +1284,79 @@ const SessionManager = (() => {
     }
   }
 
-  async function loadDashboard() {
-    if (!state) return;
+  async function loadDashboard(opts = {}) {
+    const { queryCode = '', silent = false } = opts;
+    const effectiveCode = (queryCode || state?.queryCode || state?.inventarioId || state?.sessionCode || '').trim().toUpperCase();
+    if (!effectiveCode && !state?.managerToken) return false;
+
     if (!navigator.onLine) {
-      $('dashSessionInfo').className = 'banner warn';
-      $('dashSessionInfo').textContent = 'Sem internet no momento. Conecte-se para atualizar os números da planilha.';
-      return;
+      if (!silent) {
+        $('dashSessionInfo').className = 'banner warn';
+        $('dashSessionInfo').textContent = 'Sem internet no momento. Conecte-se para atualizar os números da planilha.';
+      }
+      return false;
     }
+
     const btn = $('btnRefreshDash');
-    btn.disabled = true;
+    if (!silent) btn.disabled = true;
     try {
       const data = await postApi('getDashboard', {
-        sessionCode: state.sessionCode,
-        managerToken: state.managerToken || ''
+        queryCode: effectiveCode,
+        managerToken: state?.managerToken || ''
       });
       if (!data.ok) {
-        if (data.code === 'SESSION_CLOSED') handleSessionClosed(data.error);
-        else toast(data.error || 'Falha ao carregar painel.');
-        return;
+        if (!silent) toast(data.error || 'Não foi possível carregar o painel.', 4500);
+        return false;
       }
-      const t = data.totals || {};
-      const pct = Number(t.pctConcluido || 0);
-      $('dashSessionInfo').className = 'banner info';
-      $('dashSessionInfo').textContent = `Sessão ${data.session.sessionCode} · Gestor: ${data.session.managerName} · Iniciada em ${data.session.startedAt} · Atualizado: ${data.serverTime}`;
-      $('dashPctLabel').textContent = `${pct.toLocaleString('pt-BR')}%`;
-      $('dashProgressFill').style.width = `${Math.min(100, Math.max(0, pct))}%`;
-      $('dashTotalBase').textContent = Number(t.totalBase || 0).toLocaleString('pt-BR');
-      $('dashCounted').textContent = Number(t.totalCounted || 0).toLocaleString('pt-BR');
-      $('dashDivergente').textContent = Number(t.totalDivergente || 0).toLocaleString('pt-BR');
-      $('dashMissing').textContent = Number(t.totalMissing || 0).toLocaleString('pt-BR');
-      $('dashPending').textContent = Number(t.totalPending || 0).toLocaleString('pt-BR');
-      $('dashSessionConfs').textContent = Number(t.sessionConfRows || 0).toLocaleString('pt-BR');
-      $('dashActiveWorkers').textContent = Number(t.activeWorkers || 0).toLocaleString('pt-BR');
-      $('dashConferido').textContent = Number(t.totalConferido || 0).toLocaleString('pt-BR');
 
-      const rec = Array.isArray(data.recentActivity) ? data.recentActivity : [];
-      $('dashRecent').innerHTML = rec.length ? rec.map((x) => `<div class="asset">
-        <strong>${safe(x.plaqueta)} · ${safe(x.bem)}</strong>
-        <small>${safe(x.status)} · ${safe(x.foundSector)} · ${safe(x.foundLocality)} · ${safe(x.worker || '—')} · ${safe(x.datetime)}</small>
-      </div>`).join('') : 'Nenhuma conferência registrada ainda na planilha.';
+      lastDashIsActive = Boolean(data.inventory?.isActive);
+      DashboardRenderer.applyData(data);
+
+      if (lastDashIsActive) startDashPolling();
+      else stopDashPolling();
+      return data;
     } catch (err) {
-      $('dashSessionInfo').className = 'banner warn';
-      $('dashSessionInfo').textContent = `Não foi possível atualizar o painel: ${err?.message || 'erro de rede'}`;
+      if (!silent) {
+        $('dashSessionInfo').className = 'banner warn';
+        $('dashSessionInfo').textContent = `Não foi possível atualizar o painel: ${err?.message || 'erro de rede'}`;
+      }
+      return false;
     } finally {
-      btn.disabled = false;
+      if (!silent) btn.disabled = false;
     }
   }
 
   async function openDashboard(rawCode = '') {
     clearNotice();
-    if (state && state.sessionCode) {
+    const typed = String(rawCode || '').trim().toUpperCase();
+    if (!typed && state && (state.inventarioId || state.sessionCode || state.queryCode)) {
       showView('dashboard');
-      await loadDashboard();
+      await loadDashboard({ queryCode: state.inventarioId || state.sessionCode || state.queryCode });
       return;
     }
-    const code = String(rawCode || '').trim().toUpperCase();
-    if (code.length < 4) return toast('Digite o código da sessão ativa.');
-    if (!navigator.onLine) return toast('Conecte-se à internet para abrir o painel gerencial.');
+
+    if (typed.length < 4) return toast('Digite o Código da Sessão ou o Número do Inventário (ex.: INV-2026-01).');
+    if (!navigator.onLine) return toast('Conecte-se à internet para consultar o painel.');
 
     const btn = $('btnWatchSession');
     btn.disabled = true;
-    btn.textContent = 'Verificando...';
+    btn.textContent = 'Carregando...';
     try {
-      const data = await postApi('validateSession', { sessionCode: code });
-      if (!data.ok || !data.active) {
-        toast(data.error || 'Sessão inválida ou encerrada.', 4500);
-        return;
+      const data = await loadDashboard({ queryCode: typed });
+      if (!data) return;
+      if (!state || state.role === 'viewer') {
+        saveState({
+          role: 'viewer',
+          queryCode: typed,
+          inventarioId: data.inventory?.inventarioId || '',
+          sessionCode: data.inventory?.sessionCode || '',
+          managerName: data.inventory?.managerName || '',
+          managerEmail: '',
+          managerToken: '',
+          startedAt: data.inventory?.startedAt || ''
+        });
       }
-      saveState({
-        role: 'viewer',
-        sessionCode: data.sessionCode,
-        managerName: data.managerName || '',
-        managerEmail: '',
-        managerToken: '',
-        startedAt: data.startedAt || ''
-      });
       showView('dashboard');
-      await loadDashboard();
-    } catch (err) {
-      toast(`Erro ao abrir painel: ${err?.message || 'falha de rede'}`, 4500);
     } finally {
       btn.disabled = false;
       btn.textContent = 'Abrir Painel';
@@ -822,16 +1365,24 @@ const SessionManager = (() => {
 
   async function verifySilently() {
     if (!state || !state.sessionCode || !navigator.onLine || !getConnectionConfig().apiUrl) return;
+    if (state.role === 'viewer') return;
     try {
       const data = await postApi('validateSession', { sessionCode: state.sessionCode });
       if (data && data.ok && data.active === false) {
-        handleSessionClosed(data.error || 'A sessão de inventário foi encerrada pelo gestor.');
+        if (currentView === 'dashboard') {
+          loadDashboard({ silent: true });
+        } else {
+          handleSessionClosed(data.error || 'A sessão de inventário foi encerrada pelo gestor.');
+        }
       }
     } catch {}
   }
 
   function leaveSessionLocally() {
-    if (!confirm('Deseja sair desta sessão neste aparelho?')) return;
+    const msg = state?.role === 'viewer'
+      ? 'Voltar ao portal inicial?'
+      : 'Deseja sair desta sessão neste aparelho?';
+    if (!confirm(msg)) return;
     stopCamera();
     saveState(null);
     showView('portal');
@@ -849,10 +1400,12 @@ const SessionManager = (() => {
 
   function shareWhatsApp() {
     const code = getCode();
+    const invId = getInventarioId();
     if (!code) return;
     const baseUrl = `${location.origin}${location.pathname}`;
     const joinLink = `${baseUrl}?session=${encodeURIComponent(code)}`;
-    const text = `Sessão de Inventário Patrimonial aberta!\nCódigo: *${code}*\nAcesse pelo Chrome/Safari: ${joinLink}`;
+    const invLine = invId ? `Inventário: *${invId}*\n` : '';
+    const text = `Sessão de Inventário Patrimonial aberta!\n${invLine}Código do dia: *${code}*\nAcesse pelo Chrome/Safari: ${joinLink}`;
     window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, '_blank', 'noopener');
   }
 
@@ -866,14 +1419,14 @@ const SessionManager = (() => {
         $('joinCode').value = qSess;
         $('watchCode').value = qSess;
       }
-      if (state && state.sessionCode) {
+      if (state && (state.sessionCode || state.queryCode)) {
         if (state.role === 'viewer') {
           showView('dashboard');
-          loadDashboard();
+          loadDashboard({ queryCode: state.queryCode || state.inventarioId || state.sessionCode });
         } else {
           showView('collector');
+          verifySilently();
         }
-        verifySilently();
       } else {
         showView('portal');
         if (qSess) openSubPanel('joinPanel');
@@ -889,10 +1442,13 @@ const SessionManager = (() => {
   return {
     init,
     getCode,
+    getInventarioId,
     isManager,
     openSubPanel,
     showView,
-    startSession,
+    authenticateManager,
+    createOrResumeSession,
+    logoutPendingAuth,
     endSession,
     joinSession,
     openDashboard,
@@ -927,9 +1483,7 @@ const SyncManager = (() => {
     const { apiUrl } = getConnectionConfig();
     const sessionCode = SessionManager.getCode();
     if (!apiUrl) {
-      if (manual) {
-        toast('Informe a URL do Web App do Google Apps Script antes de sincronizar.');
-      }
+      if (manual) toast('Informe a URL do Web App do Google Apps Script antes de sincronizar.');
       return;
     }
     if (!sessionCode) return;
@@ -979,6 +1533,7 @@ const SyncManager = (() => {
             notes: e.notes || '',
             deviceId: e.deviceId || DEVICE_ID,
             sessionCode: e.sessionCode || sessionCode,
+            inventarioId: e.inventarioId || SessionManager.getInventarioId() || '',
             latitude: e.latitude ?? '',
             longitude: e.longitude ?? '',
             gpsAccuracy: e.gpsAccuracy ?? ''
@@ -1152,8 +1707,13 @@ async function renderAsset(a, code) {
 
   const previous = await StorageAdapter.getAll();
   const key = assetKey(a.PLAQUETA, a.CODIGO);
+  const curInv = SessionManager.getInventarioId();
   const alreadyCounted = previous.some((x) =>
-    x.action === 'REGISTRO' && !x.voided && assetKey(x.plaqueta, x.codigo) === key && x.status !== 'Não localizado'
+    x.action === 'REGISTRO' &&
+    !x.voided &&
+    assetKey(x.plaqueta, x.codigo) === key &&
+    x.status !== 'Não localizado' &&
+    (!curInv || !x.inventarioId || x.inventarioId === curInv)
   );
 
   $('result').innerHTML = `<div class="asset">
@@ -1209,7 +1769,11 @@ async function renderAsset(a, code) {
     if (!fs || !fl) return toast('Selecione SETOR e LOCALIDADE encontrados antes de salvar.');
     const prevNow = await StorageAdapter.getAll();
     const already = prevNow.some((x) =>
-      x.action === 'REGISTRO' && !x.voided && assetKey(x.plaqueta, x.codigo) === key && x.status !== 'Não localizado'
+      x.action === 'REGISTRO' &&
+      !x.voided &&
+      assetKey(x.plaqueta, x.codigo) === key &&
+      x.status !== 'Não localizado' &&
+      (!curInv || !x.inventarioId || x.inventarioId === curInv)
     );
     if (already && !confirm('Este patrimônio já foi contado neste aparelho. Deseja registrar uma nova conferência?')) return;
 
@@ -1241,6 +1805,7 @@ async function renderAsset(a, code) {
         datetime: dateNow(),
         deviceId: DEVICE_ID,
         sessionCode: SessionManager.getCode(),
+        inventarioId: SessionManager.getInventarioId(),
         latitude: gps.latitude,
         longitude: gps.longitude,
         gpsAccuracy: gps.gpsAccuracy
@@ -1361,7 +1926,7 @@ async function exportLocalCsv() {
   const extra = [
     'SITUACAO_INVENTARIO', 'ESTADO_CONSERVACAO', 'SETOR_ENCONTRADO', 'LOCALIDADE_ENCONTRADA',
     'COLABORADOR', 'DATA_HORA_CONTAGEM', 'CODIGO_LIDO', 'OBSERVACOES',
-    'EVENT_ID', 'SYNC_STATUS', 'SESSION_CODE', 'LATITUDE', 'LONGITUDE', 'PRECISAO_GPS'
+    'EVENT_ID', 'SYNC_STATUS', 'SESSION_CODE', 'INVENTARIO_ID', 'LATITUDE', 'LONGITUDE', 'PRECISAO_GPS'
   ];
   const lines = [[...CATALOG_HEADERS, ...extra].map(csvCell).join(';')];
   for (const e of ev) {
@@ -1369,7 +1934,7 @@ async function exportLocalCsv() {
       e.codigo, e.plaqueta, e.bem, e.originalSector, e.originalLocality,
       e.status, e.condition, e.foundSector, e.foundLocality, e.worker,
       e.datetime, e.barcodeRaw, e.notes, e.eventId, e.syncStatus,
-      e.sessionCode || '', e.latitude ?? '', e.longitude ?? '', e.gpsAccuracy ?? ''
+      e.sessionCode || '', e.inventarioId || '', e.latitude ?? '', e.longitude ?? '', e.gpsAccuracy ?? ''
     ].map(csvCell).join(';'));
   }
   download('\ufeff' + lines.join('\r\n'), 'inventario_contado_local.csv', 'text/csv;charset=utf-8');
@@ -2037,8 +2602,11 @@ $('openManagerBtn').onclick = () => SessionManager.openSubPanel('managerPanel');
 $('openJoinBtn').onclick = () => SessionManager.openSubPanel('joinPanel');
 $('openWatchBtn').onclick = () => SessionManager.openSubPanel('watchPanel');
 
-$('btnStartSession').onclick = () => SessionManager.startSession();
-$('mgrPassword').addEventListener('keydown', (e) => { if (e.key === 'Enter') SessionManager.startSession(); });
+$('btnStartSession').onclick = () => SessionManager.authenticateManager();
+$('mgrPassword').addEventListener('keydown', (e) => { if (e.key === 'Enter') SessionManager.authenticateManager(); });
+$('btnStartNewInv').onclick = () => SessionManager.createOrResumeSession('new');
+$('btnResumeInv').onclick = () => SessionManager.createOrResumeSession('resume');
+$('btnMgrLogoutAuth').onclick = () => SessionManager.logoutPendingAuth();
 $('btnEndSession').onclick = () => SessionManager.endSession();
 $('btnCollectorEnd').onclick = () => SessionManager.endSession();
 $('btnCopyCode').onclick = () => SessionManager.copyCode();
@@ -2060,11 +2628,29 @@ $('btnCollectorPortal').onclick = () => {
 $('btnRefreshDash').onclick = () => SessionManager.loadDashboard();
 $('btnDashToCollect').onclick = () => SessionManager.showView('collector');
 $('btnDashToPortal').onclick = () => {
-  if (SessionManager.isManager() || confirm('Voltar ao portal inicial?')) {
-    if (!SessionManager.isManager()) SessionManager.leaveSessionLocally();
-    else SessionManager.showView('portal');
-  }
+  if (SessionManager.isManager()) SessionManager.showView('portal');
+  else SessionManager.leaveSessionLocally();
 };
+
+// Eventos do Painel ScanDisk + Setores + Modo TV
+$('btnTvMode').onclick = () => DashboardRenderer.toggleTvMode();
+$('btnClearSectorFilter').onclick = () => DashboardRenderer.clearSectorFilter();
+$('sectorSort').onchange = (e) => DashboardRenderer.setSectorSort(e.target.value);
+$('sectorFilterInput').oninput = (e) => DashboardRenderer.setSectorSearch(e.target.value);
+$('scandiskCanvas').addEventListener('click', (e) => DashboardRenderer.handleCanvasTap(e));
+$('btnScandiskFind').onclick = () => DashboardRenderer.findInMatrix($('scandiskFind').value);
+$('scandiskFind').addEventListener('keydown', (e) => { if (e.key === 'Enter') DashboardRenderer.findInMatrix($('scandiskFind').value); });
+document.querySelectorAll('[data-status-filter]').forEach((btn) => {
+  btn.onclick = () => DashboardRenderer.setStatusFilter(btn.dataset.statusFilter);
+});
+document.addEventListener('fullscreenchange', () => DashboardRenderer.onFullscreenChange());
+
+let resizeDashTimer = null;
+window.addEventListener('resize', () => {
+  if (SessionManager.getCurrentView() !== 'dashboard') return;
+  if (resizeDashTimer) clearTimeout(resizeDashTimer);
+  resizeDashTimer = setTimeout(() => DashboardRenderer.renderCanvas(), 120);
+});
 
 $('saveConn').onclick = () => {
   saveConnectionConfig($('apiUrl').value, $('teamPin').value);
@@ -2196,7 +2782,14 @@ $('search').oninput = () => {
       const a = found[Number(b.dataset.missing)];
       const previous = await StorageAdapter.getAll();
       const key = assetKey(a.PLAQUETA, a.CODIGO);
-      if (previous.some((x) => x.action === 'REGISTRO' && !x.voided && assetKey(x.plaqueta, x.codigo) === key && x.status === 'Não localizado')) {
+      const curInv = SessionManager.getInventarioId();
+      if (previous.some((x) =>
+        x.action === 'REGISTRO' &&
+        !x.voided &&
+        assetKey(x.plaqueta, x.codigo) === key &&
+        x.status === 'Não localizado' &&
+        (!curInv || !x.inventarioId || x.inventarioId === curInv)
+      )) {
         return toast('Este bem já foi registrado como não localizado neste aparelho.');
       }
       if (!confirm('Confirma que o bem foi procurado e não localizado?')) return;
@@ -2227,6 +2820,7 @@ $('search').oninput = () => {
           datetime: dateNow(),
           deviceId: DEVICE_ID,
           sessionCode: SessionManager.getCode(),
+          inventarioId: SessionManager.getInventarioId(),
           latitude: gps.latitude,
           longitude: gps.longitude,
           gpsAccuracy: gps.gpsAccuracy
@@ -2255,6 +2849,9 @@ document.addEventListener('visibilitychange', () => {
     if (stream) stopCamera();
   } else {
     SessionManager.verifySilently();
+    if (SessionManager.getCurrentView() === 'dashboard') {
+      SessionManager.loadDashboard({ silent: true });
+    }
   }
 });
 window.addEventListener('pagehide', stopCamera);
