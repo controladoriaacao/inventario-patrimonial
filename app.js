@@ -394,22 +394,19 @@ function applyUrlQueryConfig() {
 }
 
 function updateConnectionUI(lastMsg = '') {
-  const { apiUrl, pin } = getConnectionConfig();
-  $('apiUrl').value = apiUrl;
-  $('teamPin').value = pin;
-
+  const { apiUrl } = getConnectionConfig();
   const hasApi = Boolean(apiUrl);
-  $('connSummaryPill').textContent = hasApi ? 'Configurada' : 'Não configurada';
-  $('connSummaryPill').className = 'pill ' + (hasApi ? 'ok' : 'warn');
-  $('connBox').open = !hasApi;
 
   const online = navigator.onLine;
   const netBadge = $('netBadge');
   netBadge.textContent = online ? 'Online' : 'Offline';
   netBadge.className = 'hbadge ' + (online ? 'ok' : 'warn');
 
-  if (lastMsg) $('syncInfo').textContent = lastMsg;
-  else if (!hasApi) $('syncInfo').textContent = 'Configure a URL do Google Apps Script acima para sincronizar com a planilha central.';
+  const syncInfo = $('syncInfo');
+  if (!syncInfo) return;
+  if (lastMsg) syncInfo.textContent = lastMsg;
+  else if (!hasApi) syncInfo.textContent = 'Sincronização automática indisponível sem URL padrão.';
+  else if (syncInfo.textContent.includes('Configure a URL')) syncInfo.textContent = 'Sincronização automática com a planilha ativa em segundo plano.';
 }
 
 async function postApi(action, extraPayload = {}) {
@@ -1574,10 +1571,8 @@ const SyncManager = (() => {
   }
 
   async function testConnection() {
-    const apiUrl = $('apiUrl').value.trim();
-    const pin = $('teamPin').value.trim();
-    if (!apiUrl) return toast('Cole a URL do Web App do Google Apps Script.');
-    saveConnectionConfig(apiUrl, pin);
+    const { apiUrl, pin } = getConnectionConfig();
+    if (!apiUrl) return toast('URL do Web App do Google Apps Script não configurada.');
     updateConnectionUI('Testando conexão com Google Planilhas...');
     try {
       const sep = apiUrl.includes('?') ? '&' : '?';
@@ -1588,7 +1583,6 @@ const SyncManager = (() => {
       if (!data || !data.ok) throw new Error(data?.error || 'Falha na validação');
       const msg = `Conectado! Planilha: ${data.baseRows ?? '?'} bens · ${data.confRows ?? 0} conferências (${data.serverTime || 'OK'}).`;
       updateConnectionUI(msg);
-      $('connBox').open = false;
       toast('Conexão com Google Planilhas verificada!');
       syncPending(false);
     } catch (err) {
@@ -2652,14 +2646,6 @@ window.addEventListener('resize', () => {
   resizeDashTimer = setTimeout(() => DashboardRenderer.renderCanvas(), 120);
 });
 
-$('saveConn').onclick = () => {
-  saveConnectionConfig($('apiUrl').value, $('teamPin').value);
-  updateConnectionUI('Configuração salva neste aparelho.');
-  refresh();
-  toast('Configuração salva.');
-  SyncManager.syncPending(false);
-};
-$('testConn').onclick = () => SyncManager.testConnection();
 $('syncNow').onclick = () => SyncManager.syncPending(true);
 
 $('worker').addEventListener('input', saveSession);
