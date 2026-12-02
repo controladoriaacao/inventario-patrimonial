@@ -1,4 +1,4 @@
-const CACHE_NAME = 'inventario-pwa-20261202-0813';
+const CACHE_NAME = 'inventario-pwa-20261202-1608';
 const APP_SHELL = [
   './',
   './index.html',

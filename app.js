@@ -115,6 +115,7 @@ async function loadCatalog() {
   const rows = Array.isArray(data?.rows) ? data.rows : [];
   buildCatalogIndexes(rows);
   initSelect('sector', sectors);
+  initSelect('noTagSector', sectors);
   loadSession();
   updateLocation();
   $('headerSub').textContent = `Base cadastrada: ${BASE.length.toLocaleString('pt-BR')} bens · PWA offline com sincronização`;
@@ -525,9 +526,10 @@ const DashboardRenderer = (() => {
   let foundSet = new Set();
   let divergentSet = new Set();
   let missingSet = new Set();
+  let noTagItems = [];
 
   let selectedSector = '';
-  let statusFilter = 'all'; // all | pending | found | missing
+  let statusFilter = 'all'; // all | pending | found | missing | notag
   let sectorSort = 'pct_asc';
   let sectorSearch = '';
   let selectedCodigo = '';
@@ -552,6 +554,7 @@ const DashboardRenderer = (() => {
   }
 
   function getStatusText(st) {
+    if (st === 'notag') return 'Sem Plaqueta (Sobra Física)';
     if (st === 'found') return 'Conferido';
     if (st === 'divergent') return 'Com divergência';
     if (st === 'missing') return 'Não localizado';
@@ -559,6 +562,7 @@ const DashboardRenderer = (() => {
   }
 
   function getStatusPillClass(st) {
+    if (st === 'notag') return 'info';
     if (st === 'found') return 'ok';
     if (st === 'divergent' || st === 'missing') return 'warn';
     return 'err';
@@ -569,6 +573,19 @@ const DashboardRenderer = (() => {
     foundSet = new Set((apiData.foundCodes || []).map((x) => String(x)));
     divergentSet = new Set((apiData.divergentCodes || []).map((x) => String(x)));
     missingSet = new Set((apiData.missingCodes || []).map((x) => String(x)));
+    noTagItems = (Array.isArray(apiData.noTagItems) ? apiData.noTagItems : []).map((x) => ({
+      _isNoTag: true,
+      CODIGO: String(x.tempCode || '').trim(),
+      PLAQUETA: String(x.tempCode || '').trim(),
+      BEM: String(x.descricao || '').trim(),
+      SETOR: String(x.setor || 'SEM SETOR').trim() || 'SEM SETOR',
+      LOCALIDADE: '',
+      CONSERVACAO: String(x.conservacao || '').trim(),
+      OBSERVACAO: String(x.observacao || '').trim(),
+      WORKER: String(x.worker || '').trim(),
+      DATETIME: String(x.datetime || '').trim(),
+      SESSION_CODE: String(x.sessionCode || '').trim()
+    }));
     renderAll();
   }
 
@@ -623,13 +640,18 @@ const DashboardRenderer = (() => {
     const map = new Map();
     for (const a of catalogSorted) {
       const s = a.SETOR || 'SEM SETOR';
-      if (!map.has(s)) map.set(s, { setor: s, total: 0, found: 0, missing: 0, pending: 0 });
+      if (!map.has(s)) map.set(s, { setor: s, total: 0, found: 0, missing: 0, pending: 0, noTag: 0 });
       const stObj = map.get(s);
       stObj.total++;
       const st = getItemStatus(String(a.CODIGO));
       if (st === 'found' || st === 'divergent') stObj.found++;
       else if (st === 'missing') stObj.missing++;
       else stObj.pending++;
+    }
+    for (const nt of noTagItems) {
+      const s = nt.SETOR || 'SEM SETOR';
+      if (!map.has(s)) map.set(s, { setor: s, total: 0, found: 0, missing: 0, pending: 0, noTag: 0 });
+      map.get(s).noTag++;
     }
 
     let list = [...map.values()].map((s) => {
@@ -667,7 +689,7 @@ const DashboardRenderer = (() => {
         </div>
         <div class="progress-track"><div class="progress-fill" style="width:${Math.min(100, s.pct).toFixed(1)}%"></div></div>
         <div class="sector-card-meta">
-          <span>Localizados: ${s.found}${s.missing ? ` · Não loc.: ${s.missing}` : ''}</span>
+          <span>Localizados: ${s.found}${s.missing ? ` · Não loc.: ${s.missing}` : ''}${s.noTag ? ` · <span style="color:#2563eb;font-weight:700">Sem plaq.: ${s.noTag}</span>` : ''}</span>
           <span>Pendentes: ${s.pending} / ${s.total}</span>
         </div>
       </button>`;
@@ -688,30 +710,38 @@ const DashboardRenderer = (() => {
     const wrap = $('scandiskWrap');
     if (!canvas || !wrap || !catalogSorted.length) return;
 
-    const sectorItems = selectedSector
+    const officialItems = selectedSector
       ? catalogSorted.filter((a) => (a.SETOR || 'SEM SETOR') === selectedSector)
       : catalogSorted;
+    const sectorNoTag = selectedSector
+      ? noTagItems.filter((a) => (a.SETOR || 'SEM SETOR') === selectedSector)
+      : noTagItems;
+    const combinedItems = officialItems.concat(sectorNoTag);
 
     let cntPending = 0, cntFound = 0, cntMissing = 0;
-    for (const a of sectorItems) {
+    for (const a of officialItems) {
       const st = getItemStatus(String(a.CODIGO));
       if (st === 'found' || st === 'divergent') cntFound++;
       else if (st === 'missing') cntMissing++;
       else cntPending++;
     }
 
-    $('legAll').textContent = sectorItems.length.toLocaleString('pt-BR');
+    $('legAll').textContent = combinedItems.length.toLocaleString('pt-BR');
     $('legPending').textContent = cntPending.toLocaleString('pt-BR');
     $('legFound').textContent = cntFound.toLocaleString('pt-BR');
     $('legMissing').textContent = cntMissing.toLocaleString('pt-BR');
+    $('legNoTag').textContent = sectorNoTag.length.toLocaleString('pt-BR');
 
+    const extraTagLabel = sectorNoTag.length > 0 ? ` + ${sectorNoTag.length.toLocaleString('pt-BR')} sem plaqueta` : '';
     $('scandiskTitle').textContent = selectedSector
-      ? `Matriz ScanDisk — ${selectedSector} (${sectorItems.length.toLocaleString('pt-BR')} bens)`
-      : `Matriz ScanDisk — Todos os setores (${sectorItems.length.toLocaleString('pt-BR')} bens)`;
+      ? `Matriz ScanDisk — ${selectedSector} (${officialItems.length.toLocaleString('pt-BR')} bens${extraTagLabel})`
+      : `Matriz ScanDisk — Todos os setores (${officialItems.length.toLocaleString('pt-BR')} bens${extraTagLabel})`;
     $('btnClearSectorFilter').classList.toggle('hidden', !selectedSector);
 
-    renderedItems = sectorItems.filter((a) => {
+    renderedItems = combinedItems.filter((a) => {
       if (statusFilter === 'all') return true;
+      if (statusFilter === 'notag') return Boolean(a._isNoTag);
+      if (a._isNoTag) return false;
       const st = getItemStatus(String(a.CODIGO));
       if (statusFilter === 'found') return st === 'found' || st === 'divergent';
       if (statusFilter === 'missing') return st === 'missing';
@@ -776,15 +806,19 @@ const DashboardRenderer = (() => {
     for (let i = 0; i < n; i++) {
       const a = renderedItems[i];
       const codStr = String(a.CODIGO);
-      const st = getItemStatus(codStr);
       const col = i % cols;
       const row = Math.floor(i / cols);
       const x = pad + col * step;
       const y = pad + row * step;
 
-      if (st === 'found' || st === 'divergent') ctx.fillStyle = '#16a34a';
-      else if (st === 'missing') ctx.fillStyle = '#d97706';
-      else ctx.fillStyle = '#dc2626';
+      if (a._isNoTag) {
+        ctx.fillStyle = '#2563eb';
+      } else {
+        const st = getItemStatus(codStr);
+        if (st === 'found' || st === 'divergent') ctx.fillStyle = '#16a34a';
+        else if (st === 'missing') ctx.fillStyle = '#d97706';
+        else ctx.fillStyle = '#dc2626';
+      }
 
       ctx.fillRect(x, y, cell, cell);
       if (selectedCodigo && codStr === selectedCodigo) selectedIdx = i;
@@ -802,23 +836,39 @@ const DashboardRenderer = (() => {
   }
 
   function showAssetDetailByCodigo(codStr, scrollIntoView = false) {
-    const item = catalogSorted.find((a) => String(a.CODIGO) === String(codStr));
+    const item = catalogSorted.find((a) => String(a.CODIGO) === String(codStr)) ||
+      noTagItems.find((a) => String(a.CODIGO) === String(codStr));
     const box = $('scandiskDetail');
     if (!item) {
       box.classList.add('hidden');
       return;
     }
-    const st = getItemStatus(String(item.CODIGO));
-    box.innerHTML = `
-      <div class="asset-head">
-        <div>
-          <span class="pill ${getStatusPillClass(st)}" style="margin-bottom:5px">${safe(getStatusText(st))}</span>
-          <strong>${safe(item.BEM)}</strong>
-          <small>PLAQUETA: ${safe(item.PLAQUETA)} · CÓDIGO: ${safe(item.CODIGO)}</small>
-          <small>SETOR: ${safe(item.SETOR)} · LOCALIDADE: ${safe(item.LOCALIDADE)}</small>
-        </div>
-        <button type="button" class="secondary btn-sm" id="btnCloseMatrixDetail">Fechar</button>
-      </div>`;
+
+    if (item._isNoTag) {
+      box.innerHTML = `
+        <div class="asset-head">
+          <div>
+            <span class="pill ${getStatusPillClass('notag')}" style="margin-bottom:5px">${safe(getStatusText('notag'))}</span>
+            <strong>${safe(item.BEM)}</strong>
+            <small>CÓDIGO PROVISÓRIO: ${safe(item.CODIGO)} · SETOR: ${safe(item.SETOR)}</small>
+            <small>CONSERVAÇÃO: ${safe(item.CONSERVACAO || '—')}${item.OBSERVACAO ? ` · OBS.: ${safe(item.OBSERVACAO)}` : ''}</small>
+            <small>COLABORADOR: ${safe(item.WORKER || '—')} · ${safe(item.DATETIME || '—')}${item.SESSION_CODE ? ` · SESSÃO: ${safe(item.SESSION_CODE)}` : ''}</small>
+          </div>
+          <button type="button" class="secondary btn-sm" id="btnCloseMatrixDetail">Fechar</button>
+        </div>`;
+    } else {
+      const st = getItemStatus(String(item.CODIGO));
+      box.innerHTML = `
+        <div class="asset-head">
+          <div>
+            <span class="pill ${getStatusPillClass(st)}" style="margin-bottom:5px">${safe(getStatusText(st))}</span>
+            <strong>${safe(item.BEM)}</strong>
+            <small>PLAQUETA: ${safe(item.PLAQUETA)} · CÓDIGO: ${safe(item.CODIGO)}</small>
+            <small>SETOR: ${safe(item.SETOR)} · LOCALIDADE: ${safe(item.LOCALIDADE)}</small>
+          </div>
+          <button type="button" class="secondary btn-sm" id="btnCloseMatrixDetail">Fechar</button>
+        </div>`;
+    }
     box.classList.remove('hidden');
     const closeBtn = $('btnCloseMatrixDetail');
     if (closeBtn) {
@@ -855,7 +905,7 @@ const DashboardRenderer = (() => {
 
   function findInMatrix(rawQuery) {
     const q = String(rawQuery || '').trim();
-    if (!q) return toast('Digite a plaqueta ou código do bem para localizar na matriz.');
+    if (!q) return toast('Digite a plaqueta, código ou SP-... para localizar na matriz.');
     let target = null;
     const { matches } = findAssetsByCode(q);
     if (matches.length > 0) {
@@ -864,6 +914,10 @@ const DashboardRenderer = (() => {
       const qLow = q.toLocaleLowerCase('pt-BR');
       target = catalogSorted.find((a) =>
         String(a.CODIGO) === q || a.PLAQUETA.toLocaleLowerCase('pt-BR').includes(qLow)
+      ) || noTagItems.find((a) =>
+        String(a.CODIGO).toUpperCase() === q.toUpperCase() ||
+        a.CODIGO.toLocaleLowerCase('pt-BR').includes(qLow) ||
+        a.BEM.toLocaleLowerCase('pt-BR').includes(qLow)
       );
     }
     if (!target) return toast('Patrimônio não encontrado na base.');
@@ -1829,6 +1883,88 @@ async function renderAsset(a, code) {
   };
 }
 
+function makeNoTagCode() {
+  const ts = Date.now().toString(36).toUpperCase().slice(-5);
+  const rnd = Math.random().toString(36).slice(2, 6).toUpperCase().padEnd(4, 'X');
+  return `SP-${ts}${rnd}`;
+}
+
+function openNoTagForm() {
+  if (!SessionManager.getCode()) return toast('Entre em uma sessão ativa antes de cadastrar.');
+  $('result').innerHTML = '';
+  activeAsset = null;
+  const secSel = $('noTagSector');
+  const activeSec = $('sector').value;
+  if (activeSec && [...secSel.options].some((o) => o.value === activeSec)) {
+    secSel.value = activeSec;
+  }
+  $('noTagPanel').classList.remove('hidden');
+  $('noTagDesc').focus();
+}
+
+function closeNoTagForm() {
+  $('noTagPanel').classList.add('hidden');
+  $('noTagDesc').value = '';
+  $('noTagNotes').value = '';
+  $('noTagCondition').value = 'Bom';
+}
+
+async function saveNoTagAsset() {
+  if (!SessionManager.getCode()) return toast('Entre em uma sessão ativa antes de salvar.');
+  const sec = $('noTagSector').value.trim();
+  const desc = $('noTagDesc').value.trim();
+  const cond = $('noTagCondition').value.trim() || 'Bom';
+  const notes = $('noTagNotes').value.trim();
+  if (!sec) return toast('Selecione o setor atual antes de salvar.');
+  if (!desc) return toast('Informe a descrição do bem sem plaqueta.');
+
+  const btn = $('btnSaveNoTag');
+  btn.disabled = true;
+  btn.textContent = 'Salvando...';
+  try {
+    const gps = await GpsService.captureQuick(3000);
+    const tempCode = makeNoTagCode();
+    const activeSec = $('sector').value.trim();
+    const activeLoc = $('locality').value.trim();
+    const ev = {
+      eventId: makeUuid(),
+      action: 'REGISTRO',
+      refEventId: '',
+      syncStatus: 'pending',
+      syncedAt: null,
+      voided: false,
+      createdAtMs: Date.now(),
+      worker: $('worker').value.trim(),
+      barcodeRaw: '',
+      plaqueta: tempCode,
+      codigo: tempCode,
+      bem: desc,
+      status: 'SEM_PLAQUETA',
+      condition: cond,
+      foundSector: sec,
+      foundLocality: sec === activeSec ? activeLoc : '',
+      originalSector: '',
+      originalLocality: '',
+      notes,
+      datetime: dateNow(),
+      deviceId: DEVICE_ID,
+      sessionCode: SessionManager.getCode(),
+      inventarioId: SessionManager.getInventarioId(),
+      latitude: gps.latitude,
+      longitude: gps.longitude,
+      gpsAccuracy: gps.gpsAccuracy
+    };
+    await StorageAdapter.put(ev);
+    closeNoTagForm();
+    toast(`Bem sem plaqueta salvo (${tempCode}).`);
+    await refresh();
+    SyncManager.scheduleSync(2500);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Salvar sem plaqueta';
+  }
+}
+
 function lookup() {
   const raw = $('code').value.trim();
   if (!raw) return toast('Leia ou digite o código da plaqueta.');
@@ -1881,7 +2017,8 @@ async function refresh() {
     <div class="asset-head">
       <div>
         <strong>${safe(x.plaqueta)} · ${safe(x.bem || '')}</strong>
-        <small>${safe(x.status)} · ${safe(x.foundSector)} · ${safe(x.foundLocality)} · ${safe(x.datetime)}${x.latitude !== '' && x.latitude !== undefined ? ` · GPS ±${safe(x.gpsAccuracy)}m` : ''}</small>
+        <small>${safe(x.status)} · ${safe(x.foundSector)}${x.foundLocality ? ` · ${safe(x.foundLocality)}` : ''} · ${safe(x.datetime)}${x.latitude !== '' && x.latitude !== undefined ? ` · GPS ±${safe(x.gpsAccuracy)}m` : ''}</small>
+        ${x.status === 'SEM_PLAQUETA' ? '<span class="pill info" style="margin-top:5px;margin-right:4px">Sem Plaqueta</span>' : ''}
         <span class="pill ${x.syncStatus === 'synced' ? 'ok' : 'warn'}" style="margin-top:5px">${x.syncStatus === 'synced' ? 'Sincronizado' : 'Pendente envio'}</span>
       </div>
       <button type="button" class="danger btn-sm" data-del="${safe(x.eventId)}">Excluir</button>
@@ -2657,6 +2794,9 @@ $('locality').onchange = updateLocation;
 
 $('lookup').onclick = lookup;
 $('code').addEventListener('keydown', (e) => { if (e.key === 'Enter') lookup(); });
+$('btnOpenNoTagForm').onclick = openNoTagForm;
+$('btnCancelNoTag').onclick = closeNoTagForm;
+$('btnSaveNoTag').onclick = saveNoTagAsset;
 
 $('torchBtn').onclick = async () => {
   const track = stream?.getVideoTracks()?.[0];

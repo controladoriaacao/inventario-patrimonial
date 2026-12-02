@@ -45,6 +45,8 @@ button:disabled{opacity:.5;cursor:not-allowed}
 .pill.warn{background:#fff4db;color:#8a5300}
 .pill.ok{background:#dff5ea;color:#0f5c41}
 .pill.err{background:#fdeceb;color:#9c3424}
+.pill.info{background:#dbeafe;color:#1d4ed8}
+.notag-panel{margin-top:10px;padding:12px;border-radius:12px;background:#eff6ff;border:1px solid #bfdbfe}
 .banner{border-radius:10px;padding:10px 12px;font-size:12px;line-height:1.4;margin-bottom:10px}
 .banner small{display:block;margin-top:6px;opacity:.85;font-size:11px;word-break:break-word}
 .banner.info{background:#eef6f4;border:1px solid #cde2dc;color:#1c4b40}
@@ -293,6 +295,29 @@ body.tv-mode .sector-list{max-height:58vh}
       <input id="code" inputmode="text" autocapitalize="characters" autocomplete="off" spellcheck="false" placeholder="Ex.: 11 000000180913 ou 180913">
       <button type="button" class="primary" id="lookup" style="width:100%;margin-top:9px" disabled>Carregando base...</button>
       <p class="hint">O prefixo estadual “11” é removido automaticamente na busca. Também aceita apenas o final numérico (ex.: 180913) ou plaquetas alfanuméricas (ex.: SOFT-...).</p>
+      <button type="button" class="secondary" id="btnOpenNoTagForm" style="width:100%;margin-top:8px">+ Cadastrar bem sem plaqueta (sobra física)</button>
+      <div id="noTagPanel" class="notag-panel hidden">
+        <div class="session-bar" style="margin-bottom:6px">
+          <strong style="font-size:14px;color:#1d4ed8">Cadastrar bem sem plaqueta</strong>
+          <span class="pill info">Sobra física</span>
+        </div>
+        <label for="noTagSector" style="margin-top:4px">Setor atual (obrigatório)</label>
+        <select id="noTagSector"><option value="">Selecione o setor</option></select>
+        <label for="noTagDesc">Descrição do bem (obrigatório)</label>
+        <input id="noTagDesc" placeholder="Ex.: Cadeira giratória preta, Monitor Dell 22&quot;">
+        <label for="noTagCondition">Estado de conservação (obrigatório)</label>
+        <select id="noTagCondition">
+          <option value="Bom">Bom</option>
+          <option value="Regular">Regular</option>
+          <option value="Inservível">Inservível</option>
+        </select>
+        <label for="noTagNotes">Marca / Nº de série / Observação (opcional)</label>
+        <textarea id="noTagNotes" placeholder="Opcional: marca, modelo, nº de série ou referência do local..."></textarea>
+        <div class="row" style="margin-top:10px">
+          <button type="button" class="primary" id="btnSaveNoTag">Salvar sem plaqueta</button>
+          <button type="button" class="secondary" id="btnCancelNoTag">Cancelar</button>
+        </div>
+      </div>
       <div id="result"></div>
     </section>
 
@@ -399,10 +424,11 @@ body.tv-mode .sector-list{max-height:58vh}
             <button type="button" class="leg-btn" data-status-filter="pending"><span class="swatch" style="background:#dc2626"></span>Pendentes (<span id="legPending">0</span>)</button>
             <button type="button" class="leg-btn" data-status-filter="found"><span class="swatch" style="background:#16a34a"></span>Localizados (<span id="legFound">0</span>)</button>
             <button type="button" class="leg-btn" data-status-filter="missing"><span class="swatch" style="background:#d97706"></span>Não loc. (<span id="legMissing">0</span>)</button>
+            <button type="button" class="leg-btn" data-status-filter="notag"><span class="swatch" style="background:#2563eb"></span>Sem Plaqueta (<span id="legNoTag">0</span>)</button>
           </div>
 
           <div class="scandisk-search tv-hide">
-            <input id="scandiskFind" placeholder="Localizar plaqueta ou código na matriz (ex.: 151003)">
+            <input id="scandiskFind" placeholder="Localizar plaqueta, código ou SP-... na matriz (ex.: 151003)">
             <button type="button" class="secondary" id="btnScandiskFind">Achar bloco</button>
           </div>
 
