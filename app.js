@@ -20,10 +20,24 @@ const uniq = (arr) => [...new Set(arr.filter((x) => String(x ?? '').trim()).map(
   .sort((a, b) => a.localeCompare(b, 'pt-BR'));
 
 let BASE = [];
+let CATALOG_META = null;
+let SESA_ONLY = [];
+let INST_BASE = [];
+let instLoaded = false;
+let instLoadingPromise = null;
+let instModeEnabled = false;
 let sectors = [];
 const localitiesBySector = new Map();
-const exactIndex = new Map();
-const numericIndex = new Map();
+const regularExactIndex = new Map();
+const regularNumericIndex = new Map();
+const regularIntIndex = new Map();
+const sesaOnlyExactIndex = new Map();
+const sesaOnlyNon11121Index = new Map();
+const sesaOnlyNon11121IntIndex = new Map();
+const instExactIndex = new Map();
+const instBySesa11121Index = new Map();
+const instBySuffixIndex = new Map();
+const instNumeric12Index = new Map();
 let activeAsset = null;
 let toastTimer = null;
 
@@ -84,27 +98,56 @@ function normalizeSearchText(str) {
     .toLowerCase();
 }
 
+function pushIndex(map, key, val) {
+  if (!key) return;
+  let arr = map.get(key);
+  if (!arr) {
+    arr = [];
+    map.set(key, arr);
+  }
+  arr.push(val);
+}
+
+function stripLeadingZeros(digStr) {
+  const s = String(digStr || '').replace(/^0+/, '');
+  return s || '0';
+}
+
+function formatBrl(v) {
+  const num = Number(v || 0);
+  if (!Number.isFinite(num) || num <= 0) return '';
+  return num.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+}
+
 function buildCatalogIndexes(rows) {
   BASE = rows.map((r) => {
-    const codigo = r[0] ?? '';
+    const codigo = String(r[0] ?? '').trim();
     const plaqueta = String(r[1] ?? '').trim();
-    const bem = String(r[2] ?? '');
+    const bem = String(r[2] ?? '').trim();
     const setor = String(r[3] ?? '').trim();
     const localidade = String(r[4] ?? '').trim();
+    const sesaStatus = String(r[5] ?? 'N').trim() || 'N';
+    const sesaPat = String(r[6] ?? '').trim();
+    const valorBruto = Number(r[7] ?? 0) || 0;
     return {
+      _source: 'mv_reg',
       CODIGO: codigo,
       PLAQUETA: plaqueta,
       BEM: bem,
       SETOR: setor,
       LOCALIDADE: localidade,
-      _q: normalizeSearchText(`${plaqueta}\0${codigo}\0${bem}`)
+      SESA_STATUS: sesaStatus,
+      SESA_PAT: sesaPat,
+      VALOR_BRUTO: valorBruto,
+      _q: normalizeSearchText(`${plaqueta}\0${codigo}\0${sesaPat}\0${bem}`)
     };
   });
 
   sectors = uniq(BASE.map((x) => x.SETOR));
   localitiesBySector.clear();
-  exactIndex.clear();
-  numericIndex.clear();
+  regularExactIndex.clear();
+  regularNumericIndex.clear();
+  regularIntIndex.clear();
 
   for (const a of BASE) {
     if (a.SETOR && a.LOCALIDADE) {
@@ -112,59 +155,299 @@ function buildCatalogIndexes(rows) {
       localitiesBySector.get(a.SETOR).add(a.LOCALIDADE);
     }
     const raw = a.PLAQUETA;
-    if (!raw) continue;
-    const exKey = raw.toUpperCase();
-    if (!exactIndex.has(exKey)) exactIndex.set(exKey, []);
-    exactIndex.get(exKey).push(a);
-    if (/^\d+$/.test(raw)) {
-      if (!numericIndex.has(raw)) numericIndex.set(raw, []);
-      numericIndex.get(raw).push(a);
+    if (raw) {
+      pushIndex(regularExactIndex, raw.toUpperCase(), a);
+      if (/^\d+$/.test(raw)) {
+        pushIndex(regularNumericIndex, raw, a);
+        pushIndex(regularIntIndex, stripLeadingZeros(raw), a);
+      }
+    }
+    if (a.SESA_PAT) {
+      pushIndex(regularExactIndex, a.SESA_PAT.toUpperCase(), a);
     }
   }
 }
 
+function buildSesaOnlyIndexes(rows) {
+  SESA_ONLY = rows.map((r) => {
+    const nPatSesa = String(r[0] ?? '').trim();
+    const nPatLegado = String(r[1] ?? '').trim();
+    const patrimonio = String(r[2] ?? '').trim();
+    const setorSesa = String(r[3] ?? '').trim();
+    const bloco = String(r[4] ?? 'C').trim() || 'C';
+    const categoria = String(r[5] ?? '').trim();
+    const valorBruto = Number(r[6] ?? 0) || 0;
+    return {
+      _source: 'sesa_only',
+      CODIGO: `SESA-${nPatSesa}`,
+      PLAQUETA: nPatSesa,
+      N_PATRIMONIO_LEGADO: nPatLegado,
+      BEM: patrimonio,
+      SETOR: setorSesa || 'BASE SESA',
+      LOCALIDADE: 'BASE_SESA',
+      SESA_STATUS: bloco,
+      SESA_PAT: nPatSesa,
+      CATEGORIA_INVENTARIO: categoria,
+      VALOR_BRUTO: valorBruto,
+      _q: normalizeSearchText(`${nPatSesa}\0${nPatLegado}\0${patrimonio}\0${setorSesa}`)
+    };
+  });
+
+  sesaOnlyExactIndex.clear();
+  sesaOnlyNon11121Index.clear();
+  sesaOnlyNon11121IntIndex.clear();
+
+  for (const a of SESA_ONLY) {
+    if (a.PLAQUETA) {
+      pushIndex(sesaOnlyExactIndex, a.PLAQUETA.toUpperCase(), a);
+      if (!a.PLAQUETA.startsWith('11121')) {
+        pushIndex(sesaOnlyNon11121Index, a.PLAQUETA, a);
+        if (a.PLAQUETA.startsWith('11') && a.PLAQUETA.length > 2) {
+          const tail = a.PLAQUETA.slice(2);
+          pushIndex(sesaOnlyNon11121Index, tail, a);
+          pushIndex(sesaOnlyNon11121IntIndex, stripLeadingZeros(tail), a);
+        }
+      }
+    }
+    if (a.N_PATRIMONIO_LEGADO) {
+      pushIndex(sesaOnlyExactIndex, a.N_PATRIMONIO_LEGADO.toUpperCase(), a);
+      if (!a.N_PATRIMONIO_LEGADO.startsWith('11121') && /^\d+$/.test(a.N_PATRIMONIO_LEGADO)) {
+        pushIndex(sesaOnlyNon11121Index, a.N_PATRIMONIO_LEGADO, a);
+        const tail = a.N_PATRIMONIO_LEGADO.startsWith('11') && a.N_PATRIMONIO_LEGADO.length > 2
+          ? a.N_PATRIMONIO_LEGADO.slice(2)
+          : a.N_PATRIMONIO_LEGADO;
+        pushIndex(sesaOnlyNon11121Index, tail, a);
+        pushIndex(sesaOnlyNon11121IntIndex, stripLeadingZeros(tail), a);
+      }
+    }
+  }
+}
+
+function buildInstIndexes(rows) {
+  INST_BASE = rows.map((r) => {
+    const codigo = String(r[0] ?? '').trim();
+    const plaqueta = String(r[1] ?? '').trim();
+    const bem = String(r[2] ?? '').trim();
+    const setor = String(r[3] ?? '').trim();
+    const localidade = String(r[4] ?? '').trim();
+    const sesaStatus = String(r[5] ?? 'N').trim() || 'N';
+    const sesaPat = String(r[6] ?? '').trim();
+    const valorBruto = Number(r[7] ?? 0) || 0;
+    return {
+      _source: 'inst',
+      CODIGO: codigo,
+      PLAQUETA: plaqueta,
+      BEM: bem,
+      SETOR: setor,
+      LOCALIDADE: localidade,
+      SESA_STATUS: sesaStatus,
+      SESA_PAT: sesaPat,
+      VALOR_BRUTO: valorBruto,
+      _q: normalizeSearchText(`${plaqueta}\0${codigo}\0${sesaPat}\0${bem}`)
+    };
+  });
+
+  instExactIndex.clear();
+  instBySesa11121Index.clear();
+  instBySuffixIndex.clear();
+  instNumeric12Index.clear();
+
+  for (const a of INST_BASE) {
+    const raw = a.PLAQUETA;
+    const up = raw.toUpperCase();
+    if (up) pushIndex(instExactIndex, up, a);
+
+    if (up.startsWith('INST-')) {
+      const dig = up.slice(5).replace(/\D/g, '');
+      if (dig) pushIndex(instBySuffixIndex, stripLeadingZeros(dig), a);
+    } else if (/^\d+$/.test(raw)) {
+      pushIndex(instNumeric12Index, raw, a);
+      if (raw.length < 12) pushIndex(instNumeric12Index, raw.padStart(12, '0'), a);
+    }
+
+    if (a.SESA_PAT) {
+      pushIndex(instExactIndex, a.SESA_PAT.toUpperCase(), a);
+      if (/^11121\d{9}$/.test(a.SESA_PAT)) {
+        const seq = parseInt(a.SESA_PAT.slice(5), 10);
+        const isAllowedTypo = (up === 'INST-0000000031679' && a.SESA_PAT === '11121000001679');
+        if (seq <= 5374 || isAllowedTypo) {
+          pushIndex(instBySesa11121Index, a.SESA_PAT, a);
+        }
+      }
+    }
+  }
+}
+
+async function ensureInstrumentaisLoaded() {
+  if (instLoaded) return INST_BASE;
+  if (instLoadingPromise) return instLoadingPromise;
+  const stEl = $('instModeStatus');
+  if (stEl) stEl.textContent = 'carregando 8.880...';
+  instLoadingPromise = (async () => {
+    try {
+      const res = await fetch('./instrumentais.json');
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      const rows = Array.isArray(data?.rows) ? data.rows : [];
+      buildInstIndexes(rows);
+      instLoaded = true;
+      if (stEl) stEl.textContent = `${INST_BASE.length.toLocaleString('pt-BR')} carregados`;
+      return INST_BASE;
+    } catch (err) {
+      instLoadingPromise = null;
+      if (stEl) stEl.textContent = 'erro ao carregar';
+      throw err;
+    }
+  })();
+  return instLoadingPromise;
+}
+
 async function loadCatalog() {
-  const res = await fetch('./catalog.json');
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  const data = await res.json();
+  const [catRes, sesaRes] = await Promise.all([
+    fetch('./catalog.json'),
+    fetch('./sesa_only.json').catch(() => null)
+  ]);
+  if (!catRes.ok) throw new Error(`HTTP ${catRes.status}`);
+  const data = await catRes.json();
   const rows = Array.isArray(data?.rows) ? data.rows : [];
+  CATALOG_META = data?.meta || null;
   buildCatalogIndexes(rows);
+
+  if (sesaRes && sesaRes.ok) {
+    try {
+      const sesaData = await sesaRes.json();
+      buildSesaOnlyIndexes(Array.isArray(sesaData?.rows) ? sesaData.rows : []);
+    } catch {}
+  }
+
   initSelect('sector', sectors);
   initSelect('noTagSector', sectors);
   loadSession();
   updateLocation();
-  $('headerSub').textContent = `Base cadastrada: ${BASE.length.toLocaleString('pt-BR')} bens · PWA offline com sincronização`;
+  const sesaOnlySuffix = SESA_ONLY.length ? ` · +${SESA_ONLY.length.toLocaleString('pt-BR')} Só na SESA` : '';
+  $('headerSub').textContent = `Base cadastrada: ${BASE.length.toLocaleString('pt-BR')} bens regulares · ${sectors.length} setores${sesaOnlySuffix}`;
   $('lookup').textContent = 'Localizar patrimônio';
   $('lookup').disabled = false;
   DashboardRenderer.onCatalogReady();
   await refresh();
 }
 
+function shouldAutoLoadInstrumentais(rawInput) {
+  if (instLoaded) return false;
+  const clean = String(rawInput ?? '').trim().toUpperCase();
+  if (!clean) return false;
+  if (regularExactIndex.has(clean) || sesaOnlyExactIndex.has(clean)) return false;
+  if (instModeEnabled) return true;
+  if (/^INST-/i.test(clean)) return true;
+  if (!/[A-Z]/.test(clean)) {
+    const d = clean.replace(/\D/g, '');
+    if (/^11121\d{9}$/.test(d)) {
+      if (d === '11121000001679') return true;
+      return parseInt(d.slice(5), 10) <= 5374;
+    }
+  }
+  return false;
+}
+
 function findAssetsByCode(rawInput) {
   const clean = String(rawInput ?? '').trim().toUpperCase();
   if (!clean) return { matches: [], keyUsed: '' };
-  if (exactIndex.has(clean)) return { matches: exactIndex.get(clean), keyUsed: clean };
   const compact = clean.replace(/\s+/g, ' ');
-  if (exactIndex.has(compact)) return { matches: exactIndex.get(compact), keyUsed: compact };
 
+  // 1. Match exato em Bens Regulares do MV (inclui 11d, 13d, SOFT-, LIC, INSTALACAO-, S/P e SESA_PAT)
+  if (regularExactIndex.has(clean)) return { matches: regularExactIndex.get(clean), keyUsed: clean };
+  if (regularExactIndex.has(compact)) return { matches: regularExactIndex.get(compact), keyUsed: compact };
+
+  // 2. Match exato em Só na SESA (14 dígitos e legado, incluindo os 69 itens em 11121)
+  if (sesaOnlyExactIndex.has(clean)) return { matches: sesaOnlyExactIndex.get(clean), keyUsed: clean };
+  if (sesaOnlyExactIndex.has(compact)) return { matches: sesaOnlyExactIndex.get(compact), keyUsed: compact };
+
+  // 3. Prefixo explícito INST- -> busca SOMENTE em instrumentais (12 dígitos padrão + anomalia 13d)
+  if (/^INST-/i.test(clean)) {
+    if (instExactIndex.has(clean)) return { matches: instExactIndex.get(clean), keyUsed: clean };
+    const dig = clean.slice(5).replace(/\D/g, '');
+    if (!dig) return { matches: [], keyUsed: clean };
+    const pad12 = `INST-${dig.padStart(12, '0')}`;
+    if (instExactIndex.has(pad12)) return { matches: instExactIndex.get(pad12), keyUsed: pad12 };
+    const pad13 = `INST-${dig.padStart(13, '0')}`;
+    if (instExactIndex.has(pad13)) return { matches: instExactIndex.get(pad13), keyUsed: pad13 };
+    const sufKey = stripLeadingZeros(dig);
+    if (instBySuffixIndex.has(sufKey)) return { matches: instBySuffixIndex.get(sufKey), keyUsed: pad12 };
+    return { matches: [], keyUsed: pad12 };
+  }
+
+  // 4. Código numérico puro (ou com espaços)
   if (!/[A-Z]/.test(clean)) {
     const d = clean.replace(/\D/g, '');
     if (!d) return { matches: [], keyUsed: clean };
-    if (numericIndex.has(d)) return { matches: numericIndex.get(d), keyUsed: d };
+
+    // 4a. Trava explícita série 11121 (14 dígitos): NUNCA remove "11" para cair em 11000 regulares
+    if (/^11121\d{9}$/.test(d)) {
+      if (d === '11121000001679') {
+        if (instBySesa11121Index.has(d)) return { matches: instBySesa11121Index.get(d), keyUsed: d };
+        return { matches: [], keyUsed: d };
+      }
+      const seq = parseInt(d.slice(5), 10);
+      if (seq <= 5374 && instBySesa11121Index.has(d)) {
+        return { matches: instBySesa11121Index.get(d), keyUsed: d };
+      }
+      // Para seq > 5374: nunca mapeia para INST-
+      return { matches: [], keyUsed: d };
+    }
+
+    // 4b. Regulares MV fora de 11121 (anti-colisão: não casa 11121 nem INST-)
+    if (regularNumericIndex.has(d)) return { matches: regularNumericIndex.get(d), keyUsed: d };
+    const stripped = stripLeadingZeros(d);
     if (d.startsWith('11') && d.length > 2) {
       const no11 = d.slice(2);
-      if (numericIndex.has(no11)) return { matches: numericIndex.get(no11), keyUsed: no11 };
-      if (no11.length < 12) {
-        const padNo11 = no11.padStart(12, '0');
-        if (numericIndex.has(padNo11)) return { matches: numericIndex.get(padNo11), keyUsed: padNo11 };
+      if (regularNumericIndex.has(no11)) return { matches: regularNumericIndex.get(no11), keyUsed: no11 };
+      for (const len of [12, 11, 13]) {
+        if (no11.length < len) {
+          const padded = no11.padStart(len, '0');
+          if (regularNumericIndex.has(padded)) return { matches: regularNumericIndex.get(padded), keyUsed: padded };
+        }
+      }
+      const no11Stripped = stripLeadingZeros(no11);
+      if (regularIntIndex.has(no11Stripped)) return { matches: regularIntIndex.get(no11Stripped), keyUsed: no11 };
+    } else {
+      for (const len of [12, 11, 13]) {
+        if (d.length < len) {
+          const padded = d.padStart(len, '0');
+          if (regularNumericIndex.has(padded)) return { matches: regularNumericIndex.get(padded), keyUsed: padded };
+        }
+      }
+      if (regularIntIndex.has(stripped)) return { matches: regularIntIndex.get(stripped), keyUsed: stripped };
+    }
+
+    // 4c. Só na SESA fora de 11121 (240 bens regulares)
+    if (sesaOnlyNon11121Index.has(d)) return { matches: sesaOnlyNon11121Index.get(d), keyUsed: d };
+    if (d.startsWith('11') && d.length > 2) {
+      const no11 = d.slice(2);
+      if (sesaOnlyNon11121Index.has(no11)) return { matches: sesaOnlyNon11121Index.get(no11), keyUsed: no11 };
+      const no11Stripped = stripLeadingZeros(no11);
+      if (sesaOnlyNon11121IntIndex.has(no11Stripped)) return { matches: sesaOnlyNon11121IntIndex.get(no11Stripped), keyUsed: no11 };
+    } else if (sesaOnlyNon11121IntIndex.has(stripped)) {
+      return { matches: sesaOnlyNon11121IntIndex.get(stripped), keyUsed: stripped };
+    }
+
+    // 4d. Instrumentais com plaqueta numérica de 12 dígitos (somente quando Modo Instrumentais ativo)
+    if (instModeEnabled && instLoaded) {
+      const cand = (d.startsWith('11') && d.length > 2) ? d.slice(2) : d;
+      if (instNumeric12Index.has(cand)) return { matches: instNumeric12Index.get(cand), keyUsed: cand };
+      if (cand.length < 12) {
+        const padInst = cand.padStart(12, '0');
+        if (instNumeric12Index.has(padInst)) return { matches: instNumeric12Index.get(padInst), keyUsed: padInst };
       }
     }
-    if (d.length < 12) {
-      const pad = d.padStart(12, '0');
-      if (numericIndex.has(pad)) return { matches: numericIndex.get(pad), keyUsed: pad };
-    }
+
     return { matches: [], keyUsed: d.startsWith('11') && d.length > 2 ? d.slice(2) : d };
   }
+
+  // 5. Alfanuméricos carregados no modo Instrumentais (fallback exato)
+  if (instLoaded && instExactIndex.has(clean)) {
+    return { matches: instExactIndex.get(clean), keyUsed: clean };
+  }
+
   return { matches: [], keyUsed: clean };
 }
 
@@ -813,17 +1096,46 @@ const DashboardRenderer = (() => {
 
     renderSessionBanner(lastApiData);
 
-    const pct = Number(t.pctConcluido || 0);
-    $('dashPctLabel').textContent = `${pct.toLocaleString('pt-BR')}%`;
-    $('dashProgressFill').style.width = `${Math.min(100, Math.max(0, pct))}%`;
-    $('dashTotalBase').textContent = Number(t.totalBase || BASE.length || 0).toLocaleString('pt-BR');
-    $('dashCounted').textContent = Number(t.totalCounted || 0).toLocaleString('pt-BR');
-    $('dashDivergente').textContent = Number(t.totalDivergente || 0).toLocaleString('pt-BR');
-    $('dashMissing').textContent = Number(t.totalMissing || 0).toLocaleString('pt-BR');
-    $('dashPending').textContent = Number(t.totalPending || 0).toLocaleString('pt-BR');
+    let dispTotalBase = Number(t.totalBase || BASE.length || 0);
+    let dispConferido = Number(t.totalConferido || 0);
+    let dispDivergente = Number(t.totalDivergente || 0);
+    let dispCounted = Number(t.totalCounted || 0);
+    let dispMissing = Number(t.totalMissing || 0);
+    let dispPending = Number(t.totalPending || 0);
+    let dispPct = Number(t.pctConcluido || 0);
+
+    if (catalogSorted.length > 0) {
+      let regConf = 0;
+      let regDiv = 0;
+      let regMiss = 0;
+      let regPend = 0;
+      for (const a of catalogSorted) {
+        const st = getItemStatus(String(a.CODIGO));
+        if (st === 'found') regConf++;
+        else if (st === 'divergent') regDiv++;
+        else if (st === 'missing') regMiss++;
+        else regPend++;
+      }
+      dispTotalBase = catalogSorted.length;
+      dispConferido = regConf;
+      dispDivergente = regDiv;
+      dispCounted = regConf + regDiv;
+      dispMissing = regMiss;
+      dispPending = regPend;
+      const regDone = dispCounted + regMiss;
+      dispPct = dispTotalBase > 0 ? Math.round((regDone / dispTotalBase) * 1000) / 10 : 0;
+    }
+
+    $('dashPctLabel').textContent = `${dispPct.toLocaleString('pt-BR')}%`;
+    $('dashProgressFill').style.width = `${Math.min(100, Math.max(0, dispPct))}%`;
+    $('dashTotalBase').textContent = dispTotalBase.toLocaleString('pt-BR');
+    $('dashCounted').textContent = dispCounted.toLocaleString('pt-BR');
+    $('dashDivergente').textContent = dispDivergente.toLocaleString('pt-BR');
+    $('dashMissing').textContent = dispMissing.toLocaleString('pt-BR');
+    $('dashPending').textContent = dispPending.toLocaleString('pt-BR');
     $('dashSessionConfs').textContent = Number(t.totalEvents || 0).toLocaleString('pt-BR');
     $('dashActiveWorkers').textContent = Number(t.activeWorkers || 0).toLocaleString('pt-BR');
-    $('dashConferido').textContent = Number(t.totalConferido || 0).toLocaleString('pt-BR');
+    $('dashConferido').textContent = dispConferido.toLocaleString('pt-BR');
 
     const rec = Array.isArray(lastApiData.recentActivity) ? lastApiData.recentActivity : [];
     $('dashRecent').innerHTML = rec.length ? rec.map((x) => `<div class="asset">
@@ -1972,14 +2284,25 @@ function initSelectWithCurrent(id, vals, current, placeholder = 'Selecione...') 
 // ============================================================================
 // Renderização do bem, busca e resumo local
 // ============================================================================
+function getSesaBadgeInfo(a) {
+  if (a?._source === 'sesa_only') return { text: 'Só na SESA', cls: 'sesa-only' };
+  if (a?.SESA_STATUS === 'P') return { text: 'SESA Patrimonial', cls: 'sesa-pat' };
+  if (a?.SESA_STATUS === 'C') return { text: 'SESA Extravio — Recuperado!', cls: 'sesa-ext' };
+  return { text: 'Só no MV', cls: 'sesa-mv' };
+}
+
 async function renderAsset(a, code) {
   activeAsset = a;
+  const isSesaOnly = a._source === 'sesa_only';
+  const isInst = a._source === 'inst';
   const origSector = String(a.SETOR || '').trim();
   const origLoc = String(a.LOCALIDADE || '').trim();
   const curSector = $('sector').value;
   const curLoc = $('locality').value;
-  const isDiff = (s, l) => Boolean(s && l) && (origSector !== s || origLoc !== l);
+  const isDiff = (s, l) => !isSesaOnly && Boolean(s && l) && (origSector !== s || origLoc !== l);
   const diff = isDiff(curSector, curLoc);
+  const sesaBadge = getSesaBadgeInfo(a);
+  const valFmt = formatBrl(a.VALOR_BRUTO);
 
   const previous = await StorageAdapter.getAll();
   const key = assetKey(a.PLAQUETA, a.CODIGO);
@@ -1992,21 +2315,29 @@ async function renderAsset(a, code) {
     (!curInv || !x.inventarioId || x.inventarioId === curInv)
   );
 
+  const metaLineParts = [`PLAQUETA: ${safe(a.PLAQUETA)}`, `CÓDIGO: ${safe(a.CODIGO)}`];
+  if (a.SESA_PAT && a.SESA_PAT !== a.PLAQUETA) metaLineParts.push(`SESA: ${safe(a.SESA_PAT)}`);
+  if (valFmt) metaLineParts.push(`Valor bruto: ${safe(valFmt)}`);
+
+  const statusOptionsHtml = isSesaOnly
+    ? '<option value="SO_NA_SESA" selected>Encontrado (Só na SESA)</option>'
+    : `<option value="Encontrado e conferido" ${!diff ? 'selected' : ''}>Encontrado e conferido</option>
+       <option value="Encontrado com divergência" ${diff ? 'selected' : ''}>Encontrado com divergência</option>`;
+
   $('result').innerHTML = `<div class="asset">
     <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px">
-      <span id="locPill" class="pill ${diff ? 'warn' : 'ok'}">${diff ? 'Localização divergente' : 'Cadastro localizado'}</span>
+      <span id="locPill" class="pill ${isSesaOnly ? 'sesa-only' : (diff ? 'warn' : 'ok')}">${isSesaOnly ? 'Item da Base SESA' : (diff ? 'Localização divergente' : 'Cadastro localizado')}</span>
+      ${!isSesaOnly ? `<span class="pill ${sesaBadge.cls}">${safe(sesaBadge.text)}</span>` : ''}
+      ${isInst ? '<span class="pill info">Instrumental</span>' : ''}
       ${alreadyCounted ? '<span class="pill warn">Já contado neste aparelho</span>' : ''}
     </div>
     <strong>${safe(a.BEM)}</strong>
-    <small>PLAQUETA: ${safe(a.PLAQUETA)} · CÓDIGO: ${safe(a.CODIGO)}</small>
-    <p class="hint">Cadastrado em: ${safe(origSector || '—')} · ${safe(origLoc || '—')}</p>
+    <small>${metaLineParts.join(' · ')}</small>
+    <p class="hint">${isSesaOnly ? `Setor na SESA: ${safe(origSector || '—')}${a.CATEGORIA_INVENTARIO ? ` · ${safe(a.CATEGORIA_INVENTARIO)}` : ''}` : `Cadastrado em: ${safe(origSector || '—')} · ${safe(origLoc || '—')}`}</p>
     <label for="condition">Estado de conservação</label>
     <select id="condition"><option>Bom</option><option>Regular</option><option>Ruim</option><option>Inservível</option></select>
     <label for="status">Situação</label>
-    <select id="status">
-      <option value="Encontrado e conferido" ${!diff ? 'selected' : ''}>Encontrado e conferido</option>
-      <option value="Encontrado com divergência" ${diff ? 'selected' : ''}>Encontrado com divergência</option>
-    </select>
+    <select id="status">${statusOptionsHtml}</select>
     <label for="foundSector">SETOR encontrado</label><select id="foundSector"></select>
     <label for="foundLocality">LOCALIDADE encontrada</label><select id="foundLocality"></select>
     <label for="notes">Observações</label><textarea id="notes" placeholder="Registre divergências ou informações relevantes"></textarea>
@@ -2021,6 +2352,15 @@ async function renderAsset(a, code) {
   initSelectWithCurrent('foundLocality', foundLocVals, curLoc, 'Selecione a localidade');
 
   function syncDivergence() {
+    if (isSesaOnly) {
+      $('status').value = 'SO_NA_SESA';
+      const pill = $('locPill');
+      if (pill) {
+        pill.textContent = 'Item da Base SESA';
+        pill.className = 'pill sesa-only';
+      }
+      return;
+    }
     const fs = $('foundSector').value;
     const fl = $('foundLocality').value;
     const d = isDiff(fs, fl);
@@ -2190,18 +2530,45 @@ async function saveNoTagAsset() {
   }
 }
 
-function lookup() {
+async function lookup() {
   const raw = $('code').value.trim();
   if (!raw) return toast('Leia ou digite o código da plaqueta.');
   if (!BASE.length) return toast('Aguarde o carregamento do catálogo.');
+
+  const btn = $('lookup');
+  if (shouldAutoLoadInstrumentais(raw)) {
+    const prevText = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = 'Carregando instrumentais...';
+    try {
+      await ensureInstrumentaisLoaded();
+    } catch {
+      toast('Não foi possível carregar os instrumentais. Verifique a conexão.');
+      return;
+    } finally {
+      btn.disabled = false;
+      btn.textContent = prevText === 'Carregando instrumentais...' ? 'Localizar patrimônio' : prevText;
+    }
+  }
+
   const { matches, keyUsed } = findAssetsByCode(raw);
   if (!matches.length) {
-    $('result').innerHTML = `<div class="asset"><strong>Patrimônio não encontrado</strong><p class="hint">Código utilizado na busca: ${safe(keyUsed)}. Confira a leitura ou tente a digitação manual.</p></div>`;
+    const instTip = (!instModeEnabled && !instLoaded && /^\d{4,14}$/.test(raw.replace(/\D/g, '')))
+      ? ' Se for um instrumental com plaqueta numérica, ative o “Modo Instrumentais (8.880)” abaixo.'
+      : '';
+    $('result').innerHTML = `<div class="asset"><strong>Patrimônio não encontrado</strong><p class="hint">Código utilizado na busca: ${safe(keyUsed)}.${instTip} Confira a leitura ou tente a digitação manual.</p></div>`;
     return;
   }
   if (matches.length > 1) {
-    $('result').innerHTML = '<div class="asset"><strong>Mais de um cadastro possui esta plaqueta.</strong><p class="hint">Selecione o registro correto:</p>' +
-      matches.map((a, i) => `<button type="button" class="secondary" style="width:100%;margin:4px 0;text-align:left" data-dup="${i}">${safe(a.BEM)} · ${safe(a.SETOR)} · ${safe(a.LOCALIDADE)} (Cód. ${safe(a.CODIGO)})</button>`).join('') + '</div>';
+    $('result').innerHTML = '<div class="asset"><strong>Mais de um cadastro possui esta plaqueta.</strong><p class="hint">Selecione pelo Código MV, Bem e Setor:</p>' +
+      matches.map((a, i) => {
+        const sb = getSesaBadgeInfo(a);
+        const val = formatBrl(a.VALOR_BRUTO);
+        return `<button type="button" class="secondary" style="width:100%;margin:4px 0;text-align:left" data-dup="${i}">
+          <b>Cód. ${safe(a.CODIGO)}</b> · ${safe(a.BEM)}<br>
+          <small>${safe(a.SETOR)} · ${safe(a.LOCALIDADE)} · ${safe(sb.text)}${val ? ` · ${safe(val)}` : ''}</small>
+        </button>`;
+      }).join('') + '</div>';
     document.querySelectorAll('[data-dup]').forEach((b) => {
       b.onclick = () => renderAsset(matches[Number(b.dataset.dup)], raw);
     });
@@ -2244,6 +2611,7 @@ async function refresh() {
         <strong>${safe(x.plaqueta)} · ${safe(x.bem || '')}</strong>
         <small>${safe(x.status)} · ${safe(x.foundSector)}${x.foundLocality ? ` · ${safe(x.foundLocality)}` : ''} · ${safe(x.datetime)}${x.latitude !== '' && x.latitude !== undefined ? ` · GPS ±${safe(x.gpsAccuracy)}m` : ''}</small>
         ${x.status === 'SEM_PLAQUETA' ? '<span class="pill info" style="margin-top:5px;margin-right:4px">Sem Plaqueta</span>' : ''}
+        ${x.status === 'SO_NA_SESA' ? '<span class="pill sesa-only" style="margin-top:5px;margin-right:4px">Só na SESA</span>' : ''}
         <span class="pill ${x.syncStatus === 'synced' ? 'ok' : 'warn'}" style="margin-top:5px">${x.syncStatus === 'synced' ? 'Sincronizado' : 'Pendente envio'}</span>
       </div>
       <button type="button" class="danger btn-sm" data-del="${safe(x.eventId)}">Excluir</button>
@@ -3538,6 +3906,21 @@ $('locality').onchange = updateLocation;
 
 $('lookup').onclick = lookup;
 $('code').addEventListener('keydown', (e) => { if (e.key === 'Enter') lookup(); });
+$('toggleInstrumentais').onchange = async (e) => {
+  instModeEnabled = Boolean(e.target.checked);
+  if (instModeEnabled) {
+    try {
+      await ensureInstrumentaisLoaded();
+      toast(`Modo Instrumentais ativo (${INST_BASE.length.toLocaleString('pt-BR')} itens).`);
+    } catch {
+      instModeEnabled = false;
+      e.target.checked = false;
+      toast('Falha ao carregar instrumentais. Tente novamente com internet.');
+    }
+  } else {
+    $('instModeStatus').textContent = instLoaded ? `${INST_BASE.length.toLocaleString('pt-BR')} em cache` : 'sob demanda';
+  }
+};
 $('btnOpenNoTagForm').onclick = openNoTagForm;
 $('btnCancelNoTag').onclick = closeNoTagForm;
 $('btnSaveNoTag').onclick = saveNoTagAsset;
@@ -3646,10 +4029,15 @@ function runAssetSearch() {
   const digQ = rawQ.replace(/\D/g, '');
   const no11Q = digQ.startsWith('11') && digQ.length > 4 ? digQ.slice(2) : '';
   const found = [];
-  for (let i = 0; i < BASE.length && found.length < 12; i++) {
-    const a = BASE[i];
-    if (a._q.includes(q) || (no11Q && a.PLAQUETA.includes(no11Q))) {
-      found.push(a);
+  const pools = [BASE, SESA_ONLY];
+  if (instModeEnabled && instLoaded) pools.push(INST_BASE);
+  for (let p = 0; p < pools.length && found.length < 12; p++) {
+    const arr = pools[p];
+    for (let i = 0; i < arr.length && found.length < 12; i++) {
+      const a = arr[i];
+      if (a._q.includes(q) || (no11Q && a.PLAQUETA.includes(no11Q))) {
+        found.push(a);
+      }
     }
   }
 

@@ -36,6 +36,11 @@ button:disabled{opacity:.5;cursor:not-allowed}
 .danger{background:#fff0ed;color:#9c3424;border:1px solid #f4cbc3}
 .btn-sm{padding:6px 10px;font-size:12px;min-height:32px;border-radius:8px}
 .row{display:flex;gap:8px;flex-wrap:wrap}.row>*{flex:1;min-width:120px}
+.loc-row{display:grid;grid-template-columns:1fr 1fr;gap:8px;align-items:end}
+.loc-row>div{min-width:0}
+@media(max-width:540px){.loc-row{grid-template-columns:1fr}}
+.inst-toggle{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:8px;padding:8px 10px;border-radius:10px;background:#f4f8f7;border:1px solid #d7e4e0;font-size:12px;color:#174d40;font-weight:500;cursor:pointer}
+.inst-toggle input{width:18px;height:18px;min-height:0;margin:0;accent-color:#146b55;flex-shrink:0}
 .stats{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}
 @media(min-width:460px){.stats{grid-template-columns:repeat(4,1fr)}}
 .stat{background:#edf4f1;border-radius:10px;padding:10px}
@@ -46,6 +51,10 @@ button:disabled{opacity:.5;cursor:not-allowed}
 .pill.ok{background:#dff5ea;color:#0f5c41}
 .pill.err{background:#fdeceb;color:#9c3424}
 .pill.info{background:#dbeafe;color:#1d4ed8}
+.pill.sesa-pat{background:#dcfce7;color:#166534}
+.pill.sesa-ext{background:#fef3c7;color:#92400e;border:1px solid #f59e0b}
+.pill.sesa-mv{background:#e2e8f0;color:#334155}
+.pill.sesa-only{background:#ede9fe;color:#5b21b6;border:1px solid #c4b5fd}
 .notag-panel{margin-top:10px;padding:12px;border-radius:12px;background:#eff6ff;border:1px solid #bfdbfe}
 .banner{border-radius:10px;padding:10px 12px;font-size:12px;line-height:1.4;margin-bottom:10px}
 .banner small{display:block;margin-top:6px;opacity:.85;font-size:11px;word-break:break-word}
@@ -266,7 +275,7 @@ body.tv-mode .sector-list{max-height:58vh}
       <h2>1. Identificação do colaborador e localização</h2>
       <label for="worker">Colaborador</label>
       <input id="worker" placeholder="Nome do responsável pela contagem">
-      <div class="row">
+      <div class="loc-row">
         <div><label for="sector">SETOR (padrão da planilha)</label><select id="sector"><option value="">Selecione o setor</option></select></div>
         <div><label for="locality">LOCALIDADE (padrão da planilha)</label><select id="locality"><option value="">Selecione a localidade</option></select></div>
       </div>
@@ -298,9 +307,13 @@ body.tv-mode .sector-list{max-height:58vh}
       <canvas id="scanCanvas" class="hidden"></canvas>
       <div id="photoProgress" class="hint hidden" style="margin-top:6px;font-weight:600;color:#146b55">Analisando imagem da plaqueta...</div>
       <label for="code">Código lido ou digitado</label>
-      <input id="code" inputmode="text" autocapitalize="characters" autocomplete="off" spellcheck="false" placeholder="Ex.: 11 000000180913 ou 180913">
+      <input id="code" inputmode="text" autocapitalize="characters" autocomplete="off" spellcheck="false" placeholder="Ex.: 11 000000180913, 180913 ou INST-...">
       <button type="button" class="primary" id="lookup" style="width:100%;margin-top:9px" disabled>Carregando base...</button>
-      <p class="hint">O prefixo estadual “11” é removido automaticamente na busca. Também aceita apenas o final numérico (ex.: 180913) ou plaquetas alfanuméricas (ex.: SOFT-...).</p>
+      <p class="hint">Remove automaticamente o prefixo “11” em bens regulares e busca sem colisão na Base SESA e nos instrumentais (<code>INST-</code>).</p>
+      <label class="inst-toggle" for="toggleInstrumentais">
+        <span><b>Modo Instrumentais (8.880)</b> · <span id="instModeStatus">sob demanda</span></span>
+        <input id="toggleInstrumentais" type="checkbox">
+      </label>
       <button type="button" class="secondary" id="btnOpenNoTagForm" style="width:100%;margin-top:8px">+ Cadastrar bem sem plaqueta (sobra física)</button>
       <div id="noTagPanel" class="notag-panel hidden">
         <div class="session-bar" style="margin-bottom:6px">

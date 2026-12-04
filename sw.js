@@ -1,14 +1,15 @@
-const CACHE_NAME = 'inventario-pwa-20261203-2240';
+const CACHE_NAME = 'inventario-pwa-20261203-2324';
 const APP_SHELL = [
   './',
   './index.html',
   './app.js',
   './zxing.min.js',
   './catalog.json',
+  './sesa_only.json',
   './manifest.webmanifest',
   './icon.svg'
 ];
-const STATIC_DATA_PATHS = new Set(['/zxing.min.js', '/catalog.json']);
+const STATIC_DATA_PATHS = new Set(['/zxing.min.js', '/catalog.json', '/sesa_only.json', '/instrumentais.json']);
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -28,7 +29,13 @@ self.addEventListener('activate', (event) => {
 
 function isStaticDataRequest(url) {
   const path = url.pathname;
-  return path.endsWith('/zxing.min.js') || path.endsWith('/catalog.json') || STATIC_DATA_PATHS.has(path);
+  return (
+    path.endsWith('/zxing.min.js') ||
+    path.endsWith('/catalog.json') ||
+    path.endsWith('/sesa_only.json') ||
+    path.endsWith('/instrumentais.json') ||
+    STATIC_DATA_PATHS.has(path)
+  );
 }
 
 self.addEventListener('fetch', (event) => {
