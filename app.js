@@ -77,14 +77,29 @@ const DEVICE_ID = getDeviceId();
 // ============================================================================
 // Catálogo offline (web/catalog.json) & Indexação sem colisões
 // ============================================================================
+function normalizeSearchText(str) {
+  return String(str ?? '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+}
+
 function buildCatalogIndexes(rows) {
-  BASE = rows.map((r) => ({
-    CODIGO: r[0] ?? '',
-    PLAQUETA: String(r[1] ?? '').trim(),
-    BEM: String(r[2] ?? ''),
-    SETOR: String(r[3] ?? '').trim(),
-    LOCALIDADE: String(r[4] ?? '').trim()
-  }));
+  BASE = rows.map((r) => {
+    const codigo = r[0] ?? '';
+    const plaqueta = String(r[1] ?? '').trim();
+    const bem = String(r[2] ?? '');
+    const setor = String(r[3] ?? '').trim();
+    const localidade = String(r[4] ?? '').trim();
+    return {
+      CODIGO: codigo,
+      PLAQUETA: plaqueta,
+      BEM: bem,
+      SETOR: setor,
+      LOCALIDADE: localidade,
+      _q: normalizeSearchText(`${plaqueta}\0${codigo}\0${bem}`)
+    };
+  });
 
   sectors = uniq(BASE.map((x) => x.SETOR));
   localitiesBySector.clear();
@@ -155,6 +170,7 @@ function findAssetsByCode(rawInput) {
 
 // ============================================================================
 // Armazenamento Resiliente em 3 Camadas (IndexedDB -> localStorage -> Memória)
+// com cache em memória atualizado/invalidado somente após persistência OK
 // ============================================================================
 const StorageAdapter = (() => {
   const DB_NAME = 'inventario-patrimonial-v2';
@@ -163,6 +179,32 @@ const StorageAdapter = (() => {
   let mode = 'memory';
   let db = null;
   let mem = [];
+  let cache = null; // null = frio/invalidado; Array = cópia ordenada por createdAtMs
+  let cacheVersion = 0;
+
+  function cloneEvent(ev) {
+    return { ...ev };
+  }
+
+  function sortEvents(list) {
+    return list.sort((a, b) => (a.createdAtMs || 0) - (b.createdAtMs || 0));
+  }
+
+  function upsertIntoList(baseList, items) {
+    const byId = new Map();
+    for (const ev of baseList) {
+      if (ev && ev.eventId !== undefined) byId.set(ev.eventId, cloneEvent(ev));
+    }
+    for (const item of items) {
+      if (item && item.eventId !== undefined) byId.set(item.eventId, cloneEvent(item));
+    }
+    return sortEvents([...byId.values()]);
+  }
+
+  function showStorageWarn() {
+    const el = $('storageWarn');
+    if (el) el.classList.remove('hidden');
+  }
 
   function readLS() {
     try {
@@ -183,7 +225,22 @@ const StorageAdapter = (() => {
     }
   }
 
+  async function readFromStore() {
+    if (mode === 'idb' && db) {
+      return new Promise((res, rej) => {
+        const r = db.transaction(STORE).objectStore(STORE).getAll();
+        r.onsuccess = () => res(sortEvents(r.result || []));
+        r.onerror = () => rej(r.error);
+      });
+    }
+    if (mode === 'ls') return sortEvents(readLS() || []);
+    return sortEvents(mem.map(cloneEvent));
+  }
+
   async function init() {
+    db = null;
+    cache = null;
+    cacheVersion++;
     if (typeof indexedDB !== 'undefined') {
       try {
         db = await new Promise((resolve, reject) => {
@@ -207,57 +264,137 @@ const StorageAdapter = (() => {
       return mode;
     }
     mode = 'memory';
-    $('storageWarn').classList.remove('hidden');
+    showStorageWarn();
     return mode;
   }
 
   async function getAll() {
-    if (mode === 'idb' && db) {
-      return new Promise((res, rej) => {
-        const r = db.transaction(STORE).objectStore(STORE).getAll();
-        r.onsuccess = () => {
-          const list = r.result || [];
-          list.sort((a, b) => (a.createdAtMs || 0) - (b.createdAtMs || 0));
-          res(list);
-        };
-        r.onerror = () => rej(r.error);
-      });
+    if (cache === null) {
+      const ver = cacheVersion;
+      const loaded = await readFromStore();
+      const snapshot = loaded.map(cloneEvent);
+      if (ver === cacheVersion) {
+        cache = snapshot;
+      }
+      return snapshot.map(cloneEvent);
     }
-    if (mode === 'ls') return readLS() || [];
-    return [...mem];
+    return cache.map(cloneEvent);
+  }
+
+  async function putMany(items) {
+    if (!Array.isArray(items) || !items.length) return 0;
+    const cloned = items.map(cloneEvent);
+
+    if (mode === 'idb' && db) {
+      try {
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction(STORE, 'readwrite');
+          const store = tx.objectStore(STORE);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error || new Error('Falha ao persistir no IndexedDB'));
+          tx.onabort = () => reject(tx.error || new Error('Transação IndexedDB abortada'));
+          try {
+            for (const item of cloned) store.put(item);
+          } catch (syncErr) {
+            try { tx.abort(); } catch {}
+            reject(syncErr);
+          }
+        });
+      } catch (err) {
+        cacheVersion++;
+        cache = null;
+        throw err;
+      }
+      // Atualiza cache em memória somente após tx.oncomplete (persistência confirmada)
+      cacheVersion++;
+      if (cache !== null) {
+        cache = upsertIntoList(cache, cloned);
+      }
+      return cloned.length;
+    }
+
+    if (mode === 'ls') {
+      const base = cache !== null ? cache : (readLS() || []);
+      const nextList = upsertIntoList(base, cloned);
+      if (writeLS(nextList)) {
+        cacheVersion++;
+        cache = nextList;
+      } else {
+        // Degradação segura para camada 3 (memória) preservando consistência
+        mem = nextList;
+        mode = 'memory';
+        cacheVersion++;
+        cache = nextList;
+        showStorageWarn();
+      }
+      return cloned.length;
+    }
+
+    const nextList = upsertIntoList(mem, cloned);
+    mem = nextList;
+    cacheVersion++;
+    cache = nextList;
+    return cloned.length;
   }
 
   async function put(ev) {
-    if (mode === 'idb' && db) {
-      return new Promise((res, rej) => {
-        const r = db.transaction(STORE, 'readwrite').objectStore(STORE).put(ev);
-        r.onsuccess = () => res(ev.eventId);
-        r.onerror = () => rej(r.error);
-      });
-    }
-    const list = mode === 'ls' ? (readLS() || []) : mem;
-    const idx = list.findIndex((x) => x.eventId === ev.eventId);
-    if (idx >= 0) list[idx] = ev;
-    else list.push(ev);
-    if (mode === 'ls' && !writeLS(list)) {
-      mem = list;
-      mode = 'memory';
-      $('storageWarn').classList.remove('hidden');
-    }
+    await putMany([ev]);
     return ev.eventId;
   }
 
+  async function clear() {
+    if (mode === 'idb' && db) {
+      try {
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction(STORE, 'readwrite');
+          tx.objectStore(STORE).clear();
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error || new Error('Falha ao limpar IndexedDB'));
+          tx.onabort = () => reject(tx.error || new Error('Limpeza IndexedDB abortada'));
+        });
+      } catch (err) {
+        cacheVersion++;
+        cache = null;
+        throw err;
+      }
+      cacheVersion++;
+      cache = [];
+      return true;
+    }
+
+    if (mode === 'ls') {
+      if (writeLS([])) {
+        cacheVersion++;
+        cache = [];
+        return true;
+      }
+      mem = [];
+      mode = 'memory';
+      cacheVersion++;
+      cache = [];
+      showStorageWarn();
+      return true;
+    }
+
+    mem = [];
+    cacheVersion++;
+    cache = [];
+    return true;
+  }
+
   async function markSynced(eventIds, syncedAtStr) {
-    if (!eventIds.length) return;
+    if (!Array.isArray(eventIds) || !eventIds.length) return 0;
     const idSet = new Set(eventIds);
     const all = await getAll();
+    const toUpdate = [];
     for (const ev of all) {
       if (idSet.has(ev.eventId) && ev.syncStatus !== 'synced') {
-        ev.syncStatus = 'synced';
-        ev.syncedAt = syncedAtStr;
-        await put(ev);
+        toUpdate.push({ ...ev, syncStatus: 'synced', syncedAt: syncedAtStr });
       }
     }
+    if (!toUpdate.length) return 0;
+    await putMany(toUpdate);
+    return toUpdate.length;
   }
 
   async function voidEvent(eventId) {
@@ -266,15 +403,11 @@ const StorageAdapter = (() => {
     if (!target || target.voided) return false;
 
     if (target.syncStatus !== 'synced') {
-      target.voided = true;
-      target.syncStatus = 'synced';
-      await put(target);
+      await put({ ...target, voided: true, syncStatus: 'synced' });
       return true;
     }
 
-    target.voided = true;
-    await put(target);
-
+    const updatedTarget = { ...target, voided: true };
     const estorno = {
       eventId: makeUuid(),
       action: 'ESTORNO',
@@ -283,7 +416,7 @@ const StorageAdapter = (() => {
       syncedAt: null,
       voided: false,
       createdAtMs: Date.now(),
-      worker: $('worker').value.trim() || target.worker || '',
+      worker: $('worker')?.value?.trim() || target.worker || '',
       barcodeRaw: target.barcodeRaw || '',
       plaqueta: target.plaqueta,
       codigo: target.codigo,
@@ -303,16 +436,17 @@ const StorageAdapter = (() => {
       longitude: target.longitude ?? '',
       gpsAccuracy: target.gpsAccuracy ?? ''
     };
-    await put(estorno);
+    await putMany([updatedTarget, estorno]);
     return true;
   }
 
   async function importMany(items) {
+    if (!Array.isArray(items) || !items.length) return 0;
     const existing = await getAll();
     const seenIds = new Set(existing.map((e) => e.eventId));
     const sig = (e) => `${e.plaqueta}|${e.codigo}|${e.datetime}|${e.status}|${e.foundSector}|${e.foundLocality}`;
     const seenSigs = new Set(existing.map(sig));
-    let added = 0;
+    const toInsert = [];
 
     for (const raw of items) {
       if (!raw || typeof raw !== 'object' || !raw.plaqueta) continue;
@@ -326,7 +460,7 @@ const StorageAdapter = (() => {
         syncStatus: raw.syncStatus === 'synced' ? 'synced' : 'pending',
         syncedAt: raw.syncedAt || null,
         voided: Boolean(raw.voided),
-        createdAtMs: Number(raw.createdAtMs) || Date.now() + added,
+        createdAtMs: Number(raw.createdAtMs) || Date.now() + toInsert.length,
         worker: String(raw.worker || ''),
         barcodeRaw: String(raw.barcodeRaw || ''),
         plaqueta: String(raw.plaqueta || ''),
@@ -349,13 +483,15 @@ const StorageAdapter = (() => {
       };
       seenIds.add(evId);
       seenSigs.add(sig(normalized));
-      await put(normalized);
-      added++;
+      toInsert.push(normalized);
     }
-    return added;
+
+    if (!toInsert.length) return 0;
+    await putMany(toInsert);
+    return toInsert.length;
   }
 
-  return { init, getAll, put, markSynced, voidEvent, importMany, getMode: () => mode };
+  return { init, getAll, put, putMany, markSynced, voidEvent, clear, importMany, getMode: () => mode };
 })();
 
 // ============================================================================
@@ -523,6 +659,9 @@ const GpsService = (() => {
 const DashboardRenderer = (() => {
   let catalogSorted = [];
   let lastApiData = null;
+  let dataSig = '';
+  let hasRendered = false;
+  let sectorStatsCache = null;
   let foundSet = new Set();
   let divergentSet = new Set();
   let missingSet = new Set();
@@ -537,12 +676,62 @@ const DashboardRenderer = (() => {
   let gridLayout = { cols: 1, cell: 8, gap: 2, pad: 4 };
   let isTvMode = false;
 
+  function hashList(arr, toStr) {
+    if (!Array.isArray(arr) || !arr.length) return '0:0:0';
+    let h1 = 2166136261;
+    let h2 = 0;
+    for (let i = 0; i < arr.length; i++) {
+      const s = toStr ? toStr(arr[i]) : String(arr[i] ?? '');
+      for (let j = 0; j < s.length; j++) {
+        const c = s.charCodeAt(j);
+        h1 = Math.imul(h1 ^ c, 16777619);
+        h2 = Math.imul(h2 + c + 1, 31);
+      }
+      h1 = Math.imul(h1 ^ 124, 16777619);
+      h2 = Math.imul(h2 + 124, 31);
+    }
+    return `${arr.length}:${h1 >>> 0}:${h2 >>> 0}`;
+  }
+
+  function computeDataSig(apiData) {
+    if (!apiData) return '';
+    const inv = apiData.inventory || {};
+    const t = apiData.totals || {};
+    return [
+      inv.isActive ? '1' : '0',
+      inv.inventarioId || '',
+      inv.sessionCode || '',
+      inv.sessionsCount || 0,
+      inv.endedAt || '',
+      inv.managerName || '',
+      t.pctConcluido ?? '',
+      t.totalBase ?? '',
+      t.totalCounted ?? '',
+      t.totalDivergente ?? '',
+      t.totalMissing ?? '',
+      t.totalPending ?? '',
+      t.totalEvents ?? '',
+      t.activeWorkers ?? '',
+      t.totalConferido ?? '',
+      hashList(apiData.foundCodes),
+      hashList(apiData.divergentCodes),
+      hashList(apiData.missingCodes),
+      hashList(apiData.noTagItems, (x) =>
+        `${x?.tempCode || ''}|${x?.setor || ''}|${x?.descricao || ''}|${x?.conservacao || ''}|${x?.observacao || ''}|${x?.worker || ''}|${x?.datetime || ''}|${x?.sessionCode || ''}`
+      ),
+      hashList(apiData.recentActivity, (x) =>
+        `${x?.plaqueta || ''}|${x?.bem || ''}|${x?.status || ''}|${x?.foundSector || ''}|${x?.foundLocality || ''}|${x?.worker || ''}|${x?.datetime || ''}`
+      )
+    ].join('\x1f');
+  }
+
   function onCatalogReady() {
     catalogSorted = [...BASE].sort((a, b) => {
       const sCmp = a.SETOR.localeCompare(b.SETOR, 'pt-BR');
       if (sCmp !== 0) return sCmp;
       return a.PLAQUETA.localeCompare(b.PLAQUETA, 'pt-BR');
     });
+    sectorStatsCache = null;
     if (lastApiData) renderAll();
   }
 
@@ -568,8 +757,36 @@ const DashboardRenderer = (() => {
     return 'err';
   }
 
+  function renderSessionBanner(apiData) {
+    const inv = apiData?.inventory || {};
+    const liveBadge = $('dashLiveBadge');
+    if (inv.isActive) {
+      liveBadge.textContent = '🟢 Ao vivo · 20s';
+      liveBadge.className = 'pill ok';
+    } else {
+      liveBadge.textContent = '🔒 Sessão Encerrada / Consulta';
+      liveBadge.className = 'pill warn';
+    }
+
+    const invLabel = inv.inventarioId ? `${inv.inventarioId} · ` : '';
+    const sessInfo = inv.sessionCode ? `Sessão: ${inv.sessionCode}` : '';
+    const countInfo = inv.sessionsCount > 1 ? ` · ${inv.sessionsCount} sessões acumuladas` : '';
+    const timeInfo = inv.isActive
+      ? `Atualizado: ${apiData.serverTime || ''}`
+      : `Encerrada em: ${inv.endedAt || '—'}`;
+    $('dashSessionInfo').className = inv.isActive ? 'banner info' : 'banner warn';
+    $('dashSessionInfo').textContent = `${invLabel}${sessInfo}${countInfo} · Gestor: ${inv.managerName || '—'} · ${timeInfo}`;
+  }
+
   function applyData(apiData) {
+    const nextSig = computeDataSig(apiData);
     lastApiData = apiData;
+    if (hasRendered && nextSig === dataSig && catalogSorted.length > 0) {
+      renderSessionBanner(apiData);
+      return false;
+    }
+    dataSig = nextSig;
+    sectorStatsCache = null;
     foundSet = new Set((apiData.foundCodes || []).map((x) => String(x)));
     divergentSet = new Set((apiData.divergentCodes || []).map((x) => String(x)));
     missingSet = new Set((apiData.missingCodes || []).map((x) => String(x)));
@@ -587,30 +804,14 @@ const DashboardRenderer = (() => {
       SESSION_CODE: String(x.sessionCode || '').trim()
     }));
     renderAll();
+    return true;
   }
 
   function renderAll() {
     if (!lastApiData) return;
-    const inv = lastApiData.inventory || {};
     const t = lastApiData.totals || {};
 
-    const liveBadge = $('dashLiveBadge');
-    if (inv.isActive) {
-      liveBadge.textContent = '🟢 Ao vivo · 20s';
-      liveBadge.className = 'pill ok';
-    } else {
-      liveBadge.textContent = '🔒 Sessão Encerrada / Consulta';
-      liveBadge.className = 'pill warn';
-    }
-
-    const invLabel = inv.inventarioId ? `${inv.inventarioId} · ` : '';
-    const sessInfo = inv.sessionCode ? `Sessão: ${inv.sessionCode}` : '';
-    const countInfo = inv.sessionsCount > 1 ? ` · ${inv.sessionsCount} sessões acumuladas` : '';
-    const timeInfo = inv.isActive
-      ? `Atualizado: ${lastApiData.serverTime || ''}`
-      : `Encerrada em: ${inv.endedAt || '—'}`;
-    $('dashSessionInfo').className = inv.isActive ? 'banner info' : 'banner warn';
-    $('dashSessionInfo').textContent = `${invLabel}${sessInfo}${countInfo} · Gestor: ${inv.managerName || '—'} · ${timeInfo}`;
+    renderSessionBanner(lastApiData);
 
     const pct = Number(t.pctConcluido || 0);
     $('dashPctLabel').textContent = `${pct.toLocaleString('pt-BR')}%`;
@@ -633,15 +834,19 @@ const DashboardRenderer = (() => {
     renderSectors();
     renderCanvas();
     if (selectedCodigo) showAssetDetailByCodigo(selectedCodigo, false);
+    if (catalogSorted.length > 0) hasRendered = true;
   }
 
-  function renderSectors() {
-    if (!catalogSorted.length) return;
+  function getSectorStatsList() {
+    if (sectorStatsCache) return sectorStatsCache;
     const map = new Map();
     for (const a of catalogSorted) {
       const s = a.SETOR || 'SEM SETOR';
-      if (!map.has(s)) map.set(s, { setor: s, total: 0, found: 0, missing: 0, pending: 0, noTag: 0 });
-      const stObj = map.get(s);
+      let stObj = map.get(s);
+      if (!stObj) {
+        stObj = { setor: s, _q: normalizeSearchText(s), total: 0, found: 0, missing: 0, pending: 0, noTag: 0 };
+        map.set(s, stObj);
+      }
       stObj.total++;
       const st = getItemStatus(String(a.CODIGO));
       if (st === 'found' || st === 'divergent') stObj.found++;
@@ -650,19 +855,29 @@ const DashboardRenderer = (() => {
     }
     for (const nt of noTagItems) {
       const s = nt.SETOR || 'SEM SETOR';
-      if (!map.has(s)) map.set(s, { setor: s, total: 0, found: 0, missing: 0, pending: 0, noTag: 0 });
-      map.get(s).noTag++;
+      let stObj = map.get(s);
+      if (!stObj) {
+        stObj = { setor: s, _q: normalizeSearchText(s), total: 0, found: 0, missing: 0, pending: 0, noTag: 0 };
+        map.set(s, stObj);
+      }
+      stObj.noTag++;
     }
 
-    let list = [...map.values()].map((s) => {
+    sectorStatsCache = [...map.values()].map((s) => {
       const done = s.found + s.missing;
       const pct = s.total > 0 ? (done / s.total) * 100 : 0;
       return { ...s, done, pct };
     });
+    return sectorStatsCache;
+  }
 
-    const q = sectorSearch.trim().toLocaleLowerCase('pt-BR');
+  function renderSectors() {
+    if (!catalogSorted.length) return;
+    let list = [...getSectorStatsList()];
+
+    const q = normalizeSearchText(sectorSearch.trim());
     if (q) {
-      list = list.filter((s) => s.setor.toLocaleLowerCase('pt-BR').includes(q));
+      list = list.filter((s) => s._q.includes(q));
     }
 
     list.sort((a, b) => {
@@ -694,15 +909,31 @@ const DashboardRenderer = (() => {
         </div>
       </button>`;
     }).join('');
+  }
 
-    container.querySelectorAll('[data-sector-card]').forEach((btn) => {
-      btn.onclick = () => {
-        const name = btn.dataset.sectorCard;
-        selectedSector = (selectedSector === name) ? '' : name;
-        renderSectors();
-        renderCanvas();
-      };
-    });
+  function handleSectorCardClick(ev) {
+    const container = $('sectorCards');
+    const targetEl = ev?.target?.nodeType === 3 ? ev.target.parentElement : ev?.target;
+    const btn = targetEl && typeof targetEl.closest === 'function'
+      ? targetEl.closest('[data-sector-card]')
+      : null;
+    if (!btn || !container || !container.contains(btn)) return;
+    const name = btn.dataset.sectorCard;
+    selectedSector = (selectedSector === name) ? '' : name;
+    renderSectors();
+    renderCanvas();
+  }
+
+  function handleDetailClick(ev) {
+    const targetEl = ev?.target?.nodeType === 3 ? ev.target.parentElement : ev?.target;
+    const closeBtn = targetEl && typeof targetEl.closest === 'function'
+      ? targetEl.closest('#btnCloseMatrixDetail')
+      : null;
+    if (!closeBtn) return;
+    selectedCodigo = '';
+    const box = $('scandiskDetail');
+    if (box) box.classList.add('hidden');
+    renderCanvas();
   }
 
   function renderCanvas() {
@@ -870,14 +1101,6 @@ const DashboardRenderer = (() => {
         </div>`;
     }
     box.classList.remove('hidden');
-    const closeBtn = $('btnCloseMatrixDetail');
-    if (closeBtn) {
-      closeBtn.onclick = () => {
-        selectedCodigo = '';
-        box.classList.add('hidden');
-        renderCanvas();
-      };
-    }
     if (scrollIntoView) {
       box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     }
@@ -992,6 +1215,8 @@ const DashboardRenderer = (() => {
     applyData,
     renderCanvas,
     handleCanvasTap,
+    handleSectorCardClick,
+    handleDetailClick,
     findInMatrix,
     setSectorSort,
     setSectorSearch,
@@ -2105,17 +2330,66 @@ function feedbackSuccess() {
 }
 
 const BarcodeEngine = (() => {
-  const NATIVE_FORMATS = ['code_128', 'code_39', 'code_93', 'itf', 'codabar', 'ean_13', 'ean_8', 'upc_a', 'upc_e', 'qr_code', 'data_matrix'];
-  let nativeDetector = null;
+  const LIVE_NATIVE_FORMATS = ['code_128', 'code_39', 'qr_code', 'data_matrix', 'itf'];
+  const LIVE_ALLOWED_FORMATS = new Set(['CODE_128', 'CODE_39', 'QR_CODE', 'DATA_MATRIX', 'ITF']);
+  const PHOTO_NATIVE_FORMATS = ['code_128', 'code_39', 'code_93', 'itf', 'codabar', 'ean_13', 'ean_8', 'upc_a', 'upc_e', 'qr_code', 'data_matrix'];
+  const ITF_LIVE_PATTERN = /^(11\d{12}|0000\d{8})$/;
+  const LIVE_ITF_ALLOWED_LENGTHS = [12, 14];
+  const LIVE_ROI_W_RATIO = 0.86;
+  const LIVE_ROI_H_RATIO = 0.30;
+  const LIVE_ROI_MAX_WIDTH = 760;
+
+  let nativeLiveDetector = null;
+  let nativeLiveCoversAll = false;
+  let nativePhotoDetector = null;
   let nativeFailCount = 0;
-  let zxingFastReader = null;
-  let zxingHardReader = null;
+  let zxingLiveFastReader = null;
+  let zxingLiveHardReader = null;
+  let zxingPhotoReader = null;
+  let lastLiveMode = null;
   let initPromise = null;
 
-  function makeReader(formats, tryHarder) {
+  function resetLiveMode() {
+    lastLiveMode = null;
+  }
+
+  function normalizeFormat(fmt) {
+    if (fmt === null || fmt === undefined) return '';
+    if (typeof fmt === 'number' && typeof ZXing !== 'undefined' && ZXing.BarcodeFormat) {
+      const mapped = ZXing.BarcodeFormat[fmt] ||
+        Object.keys(ZXing.BarcodeFormat).find((k) => ZXing.BarcodeFormat[k] === fmt);
+      return String(mapped || fmt).trim().toUpperCase().replace(/-/g, '_');
+    }
+    return String(fmt).trim().toUpperCase().replace(/-/g, '_');
+  }
+
+  function cleanBarcodeText(raw) {
+    return String(raw ?? '').replace(/[\x00-\x1f\x7f]+/g, '').trim();
+  }
+
+  function validateLiveDetection(hit) {
+    if (!hit || typeof hit !== 'object') return null;
+    const format = normalizeFormat(hit.format);
+    if (!LIVE_ALLOWED_FORMATS.has(format)) return null;
+    const text = cleanBarcodeText(hit.text);
+    if (!text) return null;
+    if (format === 'ITF') {
+      const compact = text.replace(/\s+/g, '');
+      if (!ITF_LIVE_PATTERN.test(compact)) return null;
+      return { text: compact, format: 'ITF' };
+    }
+    const alnum = text.replace(/[^A-Za-z0-9]/g, '');
+    if (alnum.length < 4) return null;
+    return { text, format };
+  }
+
+  function makeReader(formats, tryHarder, allowedLengths = null) {
     const hints = new Map();
     hints.set(ZXing.DecodeHintType.POSSIBLE_FORMATS, formats);
     if (tryHarder) hints.set(ZXing.DecodeHintType.TRY_HARDER, true);
+    if (allowedLengths && ZXing.DecodeHintType.ALLOWED_LENGTHS !== undefined) {
+      hints.set(ZXing.DecodeHintType.ALLOWED_LENGTHS, allowedLengths);
+    }
     const r = new ZXing.MultiFormatReader();
     r.setHints(hints);
     return r;
@@ -2126,7 +2400,14 @@ const BarcodeEngine = (() => {
     initPromise = (async () => {
       if (typeof ZXing !== 'undefined' && ZXing.MultiFormatReader) {
         try {
-          const formats = [
+          const liveFormats = [
+            ZXing.BarcodeFormat.CODE_128,
+            ZXing.BarcodeFormat.CODE_39,
+            ZXing.BarcodeFormat.QR_CODE,
+            ZXing.BarcodeFormat.DATA_MATRIX,
+            ZXing.BarcodeFormat.ITF
+          ].filter((x) => x !== undefined);
+          const photoFormats = [
             ZXing.BarcodeFormat.CODE_128,
             ZXing.BarcodeFormat.CODE_39,
             ZXing.BarcodeFormat.CODE_93,
@@ -2139,15 +2420,23 @@ const BarcodeEngine = (() => {
             ZXing.BarcodeFormat.QR_CODE,
             ZXing.BarcodeFormat.DATA_MATRIX
           ].filter((x) => x !== undefined);
-          zxingFastReader = makeReader(formats, false);
-          zxingHardReader = makeReader(formats, true);
+          zxingLiveFastReader = makeReader(liveFormats, false, LIVE_ITF_ALLOWED_LENGTHS);
+          zxingLiveHardReader = makeReader(liveFormats, true, LIVE_ITF_ALLOWED_LENGTHS);
+          zxingPhotoReader = makeReader(photoFormats, true);
         } catch {}
       }
       if ('BarcodeDetector' in window && typeof BarcodeDetector.getSupportedFormats === 'function') {
         try {
           const supported = await BarcodeDetector.getSupportedFormats();
-          const formats = NATIVE_FORMATS.filter((f) => supported.includes(f));
-          if (formats.length) nativeDetector = new BarcodeDetector({ formats });
+          const liveFmts = LIVE_NATIVE_FORMATS.filter((f) => supported.includes(f));
+          if (liveFmts.length) {
+            nativeLiveDetector = new BarcodeDetector({ formats: liveFmts });
+            nativeLiveCoversAll = (liveFmts.length === LIVE_NATIVE_FORMATS.length);
+          }
+          const photoFmts = PHOTO_NATIVE_FORMATS.filter((f) => supported.includes(f));
+          if (photoFmts.length) {
+            nativePhotoDetector = new BarcodeDetector({ formats: photoFmts });
+          }
         } catch {}
       }
     })();
@@ -2159,19 +2448,21 @@ const BarcodeEngine = (() => {
     const source = new ZXing.HTMLCanvasElementLuminanceSource(canvas, false);
     let rotatedSource = null;
     source.isRotateSupported = () => Boolean(allowRotate);
-    source.rotateCounterClockwise = () => {
-      if (!rotatedSource) {
-        const rotCanvas = document.createElement('canvas');
-        rotCanvas.width = canvas.height;
-        rotCanvas.height = canvas.width;
-        const rctx = rotCanvas.getContext('2d', { willReadFrequently: true });
-        rctx.translate(0, rotCanvas.height);
-        rctx.rotate(-Math.PI / 2);
-        rctx.drawImage(canvas, 0, 0);
-        rotatedSource = createCanvasSource(rotCanvas, false);
-      }
-      return rotatedSource;
-    };
+    if (allowRotate) {
+      source.rotateCounterClockwise = () => {
+        if (!rotatedSource) {
+          const rotCanvas = document.createElement('canvas');
+          rotCanvas.width = canvas.height;
+          rotCanvas.height = canvas.width;
+          const rctx = rotCanvas.getContext('2d', { willReadFrequently: true });
+          rctx.translate(0, rotCanvas.height);
+          rctx.rotate(-Math.PI / 2);
+          rctx.drawImage(canvas, 0, 0);
+          rotatedSource = createCanvasSource(rotCanvas, false);
+        }
+        return rotatedSource;
+      };
+    }
     return source;
   }
 
@@ -2179,8 +2470,12 @@ const BarcodeEngine = (() => {
     try {
       const res = reader.decodeWithState(bitmap);
       if (res && res.getText()) {
+        const text = res.getText();
+        const format = normalizeFormat(
+          typeof res.getBarcodeFormat === 'function' ? res.getBarcodeFormat() : ''
+        );
         try { reader.reset(); } catch {}
-        return res.getText();
+        return { text, format };
       }
     } catch {}
     try { reader.reset(); } catch {}
@@ -2188,50 +2483,117 @@ const BarcodeEngine = (() => {
   }
 
   function decodeCanvasWithZXing(canvas, opts = {}) {
-    const { tryInverted = false, hard = true, allowRotate = true } = opts;
-    const reader = hard ? (zxingHardReader || zxingFastReader) : (zxingFastReader || zxingHardReader);
+    const { tryInverted = false, hard = true, allowRotate = true, liveOnly = false } = opts;
+    const reader = liveOnly
+      ? (hard ? (zxingLiveHardReader || zxingLiveFastReader) : (zxingLiveFastReader || zxingLiveHardReader))
+      : (zxingPhotoReader || zxingLiveHardReader || zxingLiveFastReader);
     if (!reader) return null;
+
+    const acceptHit = (rawHit) => {
+      if (!rawHit) return null;
+      if (liveOnly) return validateLiveDetection(rawHit);
+      const text = cleanBarcodeText(rawHit.text);
+      return text ? { text, format: normalizeFormat(rawHit.format) } : null;
+    };
+
     try {
-      const source = createCanvasSource(canvas, hard && allowRotate);
-      const hit1 = runReader(reader, new ZXing.BinaryBitmap(new ZXing.HybridBinarizer(source)));
+      const source = createCanvasSource(canvas, !liveOnly && hard && allowRotate);
+      const hit1 = acceptHit(runReader(reader, new ZXing.BinaryBitmap(new ZXing.HybridBinarizer(source))));
       if (hit1) return hit1;
       if (hard) {
-        const hit2 = runReader(reader, new ZXing.BinaryBitmap(new ZXing.GlobalHistogramBinarizer(source)));
+        const hit2 = acceptHit(runReader(reader, new ZXing.BinaryBitmap(new ZXing.GlobalHistogramBinarizer(source))));
         if (hit2) return hit2;
       }
       if (tryInverted && ZXing.InvertedLuminanceSource) {
         const inv = new ZXing.InvertedLuminanceSource(source);
-        const hit3 = runReader(reader, new ZXing.BinaryBitmap(new ZXing.HybridBinarizer(inv)));
+        const hit3 = acceptHit(runReader(reader, new ZXing.BinaryBitmap(new ZXing.HybridBinarizer(inv))));
         if (hit3) return hit3;
       }
     } catch {}
     return null;
   }
 
-  async function detectNativeSafe(source, timeoutMs = 1500) {
-    if (!nativeDetector) return null;
+  async function detectNativeSafe(detector, source, timeoutMs = 1500, liveOnly = false) {
+    if (!detector) return null;
     let timer = null;
     try {
       const codes = await Promise.race([
-        nativeDetector.detect(source),
+        detector.detect(source),
         new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('timeout')), timeoutMs); })
       ]);
       clearTimeout(timer);
-      nativeFailCount = 0;
-      if (codes && codes.length && codes[0].rawValue) return codes[0].rawValue;
-      return null;
+      if (detector === nativeLiveDetector) nativeFailCount = 0;
+      if (!Array.isArray(codes) || !codes.length) return null;
+
+      const roi = (liveOnly && source && source.videoWidth && source.videoHeight)
+        ? computeLiveRoi(source)
+        : null;
+      const candidates = [];
+      for (const item of codes) {
+        if (!item || !item.rawValue) continue;
+        const rawHit = {
+          text: String(item.rawValue),
+          format: normalizeFormat(item.format)
+        };
+        if (liveOnly) {
+          const valid = validateLiveDetection(rawHit);
+          if (!valid) continue;
+          const bb = item.boundingBox || null;
+          if (roi && bb && typeof bb.x === 'number' && typeof bb.y === 'number' &&
+              typeof bb.width === 'number' && typeof bb.height === 'number' &&
+              (bb.width > 0 || bb.height > 0)) {
+            const overlapsRoi =
+              (bb.x + bb.width) >= roi.sx &&
+              bb.x <= (roi.sx + roi.sw) &&
+              (bb.y + bb.height) >= roi.sy &&
+              bb.y <= (roi.sy + roi.sh);
+            if (!overlapsRoi) continue;
+          }
+          candidates.push({ ...valid, boundingBox: bb });
+        } else {
+          const text = cleanBarcodeText(rawHit.text);
+          if (text) return { text, format: rawHit.format };
+        }
+      }
+      if (!candidates.length) return null;
+      if (candidates.length === 1 || !source || !source.videoWidth || !source.videoHeight) {
+        return { text: candidates[0].text, format: candidates[0].format };
+      }
+
+      const cx = source.videoWidth / 2;
+      const cy = source.videoHeight / 2;
+      let best = candidates[0];
+      let bestDist = Infinity;
+      for (const cand of candidates) {
+        const bb = cand.boundingBox;
+        if (!bb || typeof bb.x !== 'number' || typeof bb.y !== 'number') continue;
+        const bx = bb.x + (bb.width || 0) / 2;
+        const by = bb.y + (bb.height || 0) / 2;
+        const dist = (bx - cx) * (bx - cx) + (by - cy) * (by - cy);
+        if (dist < bestDist) {
+          bestDist = dist;
+          best = cand;
+        }
+      }
+      return { text: best.text, format: best.format };
     } catch {
       if (timer) clearTimeout(timer);
-      nativeFailCount++;
-      if (nativeFailCount >= 3) nativeDetector = null;
+      if (detector === nativeLiveDetector) {
+        nativeFailCount++;
+        if (nativeFailCount >= 3) {
+          nativeLiveDetector = null;
+          nativeLiveCoversAll = false;
+        }
+      }
       return null;
     }
   }
 
   async function detectCanvas(canvas, opts = {}) {
-    const nativeHit = await detectNativeSafe(canvas, 2000);
+    const detector = nativePhotoDetector || nativeLiveDetector;
+    const nativeHit = await detectNativeSafe(detector, canvas, 2000, false);
     if (nativeHit) return nativeHit;
-    return decodeCanvasWithZXing(canvas, opts);
+    return decodeCanvasWithZXing(canvas, { ...opts, liveOnly: false });
   }
 
   function enhanceContrast(ctx, w, h) {
@@ -2259,41 +2621,78 @@ const BarcodeEngine = (() => {
     ctx.putImageData(img, 0, 0);
   }
 
-  async function detectVideoFrame(video, tick) {
-    await init();
-    if (!video || video.readyState < 2 || !video.videoWidth || !video.videoHeight) return null;
-    const nativeVideoHit = await detectNativeSafe(video, 1200);
-    if (nativeVideoHit) return nativeVideoHit;
-    if (!nativeDetector && !zxingFastReader && !zxingHardReader) return null;
-
-    const canvas = $('scanCanvas');
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  function computeLiveRoi(video) {
     const vw = video.videoWidth;
     const vh = video.videoHeight;
-    const isPortrait = vh > vw;
-    const mode = tick % 4;
-    const cropMode = (mode !== 1);
-    const boost = (mode === 3);
-    const sx = cropMode ? Math.round(vw * 0.04) : 0;
-    const sy = cropMode ? Math.round(vh * (isPortrait ? 0.26 : 0.20)) : 0;
-    const sw = cropMode ? Math.round(vw * 0.92) : vw;
-    const sh = cropMode ? Math.round(vh * (isPortrait ? 0.48 : 0.60)) : vh;
-    const maxDim = mode === 0 ? 1080 : (mode === 1 ? 960 : 1000);
-    const scale = Math.min(1, maxDim / Math.max(sw, sh));
-    canvas.width = Math.max(1, Math.round(sw * scale));
-    canvas.height = Math.max(1, Math.round(sh * scale));
-    ctx.drawImage(video, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
-    if (boost) enhanceContrast(ctx, canvas.width, canvas.height);
-
-    const nativeCanvasHit = await detectNativeSafe(canvas, 1200);
-    if (nativeCanvasHit) return nativeCanvasHit;
-
-    const fastHit = decodeCanvasWithZXing(canvas, { hard: false, tryInverted: mode === 2, allowRotate: false });
-    if (fastHit) return fastHit;
-    if (mode === 0 || mode === 2) {
-      return decodeCanvasWithZXing(canvas, { hard: true, tryInverted: mode === 2, allowRotate: true });
+    const cw = video.clientWidth || 0;
+    const ch = video.clientHeight || 0;
+    let visW = vw;
+    let visH = vh;
+    if (cw > 0 && ch > 0) {
+      const videoAspect = vw / vh;
+      const elemAspect = cw / ch;
+      if (videoAspect > elemAspect) {
+        visH = vh;
+        visW = vh * elemAspect;
+      } else {
+        visW = vw;
+        visH = vw / elemAspect;
+      }
     }
-    return null;
+    const sw = Math.max(1, Math.round(visW * LIVE_ROI_W_RATIO));
+    const sh = Math.max(1, Math.round(visH * LIVE_ROI_H_RATIO));
+    const sx = Math.max(0, Math.round((vw - sw) / 2));
+    const sy = Math.max(0, Math.round((vh - sh) / 2));
+    const scale = Math.min(1, LIVE_ROI_MAX_WIDTH / Math.max(sw, sh));
+    const dw = Math.max(1, Math.round(sw * scale));
+    const dh = Math.max(1, Math.round(sh * scale));
+    return { sx, sy, sw, sh, dw, dh };
+  }
+
+  async function detectVideoFrame(video, tick, opts = {}) {
+    await init();
+    if (!video || video.readyState < 2 || !video.videoWidth || !video.videoHeight) return null;
+
+    const confirming = Boolean(opts && opts.confirming);
+    if (!confirming) lastLiveMode = null;
+
+    // Elimina redundância nativo + ZXing no mesmo tick no Android:
+    // usa apenas BarcodeDetector quando cobre todos os formatos ao vivo;
+    // se cobrir subconjunto, alterna em ticks distintos (mantendo o motor que
+    // abriu o consenso no tick de confirmação para evitar reset por frames em branco).
+    const useNativeThisTick = (confirming && lastLiveMode)
+      ? (lastLiveMode.engine === 'native' && Boolean(nativeLiveDetector))
+      : (Boolean(nativeLiveDetector) && (nativeLiveCoversAll || (tick % 2 === 0)));
+    if (useNativeThisTick) {
+      const nativeHit = await detectNativeSafe(nativeLiveDetector, video, 900, true);
+      if (nativeHit) lastLiveMode = { engine: 'native' };
+      return nativeHit;
+    }
+
+    if (!zxingLiveFastReader && !zxingLiveHardReader) return null;
+
+    const canvas = $('scanCanvas');
+    if (!canvas) return null;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    const roi = computeLiveRoi(video);
+    canvas.width = roi.dw;
+    canvas.height = roi.dh;
+    ctx.drawImage(video, roi.sx, roi.sy, roi.sw, roi.sh, 0, 0, roi.dw, roi.dh);
+
+    // Loop ao vivo sem enhanceContrast e sem rotateCounterClockwise (allowRotate: false).
+    // Quando há leitura pendente de confirmação, repete imediatamente o modo vencedor
+    // (hard/inverted) para não perder o consenso por frames rápidos intermediários.
+    const stickZxing = confirming && lastLiveMode && lastLiveMode.engine === 'zxing';
+    const useHard = stickZxing ? lastLiveMode.hard : (tick % 3 === 2);
+    const tryInverted = stickZxing ? lastLiveMode.tryInverted : (tick % 6 === 5);
+    const hit = decodeCanvasWithZXing(canvas, {
+      hard: useHard,
+      tryInverted,
+      allowRotate: false,
+      liveOnly: true
+    });
+    if (hit) lastLiveMode = { engine: 'zxing', hard: useHard, tryInverted };
+    return hit;
   }
 
   async function loadImageSource(file) {
@@ -2352,8 +2751,8 @@ const BarcodeEngine = (() => {
       for (let i = 0; i < passes.length; i++) {
         await new Promise((r) => setTimeout(r, 0));
         passes[i]();
-        const code = await detectCanvas(canvas, { tryInverted: i === 0 || i === 4, hard: true, allowRotate: i !== 3 });
-        if (code) return code;
+        const hit = await detectCanvas(canvas, { tryInverted: i === 0 || i === 4, hard: true, allowRotate: i !== 3 });
+        if (hit && hit.text) return hit.text;
       }
       return null;
     } finally {
@@ -2363,12 +2762,267 @@ const BarcodeEngine = (() => {
     }
   }
 
-  return { init, detectVideoFrame, detectImageFile, label: () => nativeDetector ? 'Nativo + ZXing offline' : 'ZXing offline' };
+  return {
+    init,
+    detectVideoFrame,
+    detectImageFile,
+    validateLiveDetection,
+    computeLiveRoi,
+    resetLiveMode,
+    isNativeActive: () => Boolean(nativeLiveDetector),
+    label: () => nativeLiveDetector ? 'Leitor nativo' : 'ZXing offline'
+  };
+})();
+
+const LiveScanConsensus = (() => {
+  const WINDOW_MS = 1200;
+  const REQUIRED_HITS = 2;
+  const MAX_BLANK_FRAMES = 1;
+  let candidate = '';
+  let count = 0;
+  let firstTs = 0;
+  let blankStreak = 0;
+
+  function reset() {
+    candidate = '';
+    count = 0;
+    firstTs = 0;
+    blankStreak = 0;
+  }
+
+  function feed(validHit, now = Date.now()) {
+    if (!validHit || !validHit.text) {
+      if (candidate) {
+        blankStreak++;
+        const elapsed = now - firstTs;
+        if (blankStreak > MAX_BLANK_FRAMES || elapsed > WINDOW_MS || elapsed < 0) {
+          reset();
+        }
+      }
+      return { confirmed: null, pending: Boolean(candidate) };
+    }
+
+    const code = validHit.text;
+    const elapsed = now - firstTs;
+    if (candidate && candidate === code && elapsed >= 0 && elapsed <= WINDOW_MS) {
+      count++;
+      blankStreak = 0;
+      if (count >= REQUIRED_HITS) {
+        const confirmed = { text: code, format: validHit.format || '' };
+        reset();
+        return { confirmed, pending: false };
+      }
+      return { confirmed: null, pending: true };
+    }
+
+    candidate = code;
+    count = 1;
+    firstTs = now;
+    blankStreak = 0;
+    return { confirmed: null, pending: true };
+  }
+
+  return { reset, feed };
 })();
 
 let stream = null, scanTimer = null, isStartingCam = false, isScanningFrame = false, scanTick = 0, camSessionSeq = 0;
-let torchOn = false, zoomActive = false, zoomCap = null, videoDevices = [], currentDeviceIdx = -1, pendingResumeHandler = null;
+let liveConsensusPending = false;
+let torchOn = false, zoomActive = false, zoomCap = null, zoomSteps = [], zoomStepIdx = 0;
+let videoDevices = [], currentDeviceIdx = -1, pendingResumeHandler = null;
+let focusRestoreTimer = null, focusRingTimer = null, lastFocusTapMs = 0, lastCamBadgeText = '';
 const brokenDeviceIds = new Set();
+
+const ULTRA_WIDE_CAM_RE = /ultra[\s-]*(wide|angular|grande)|(?:^|[^0-9])0[.,]5(?:x|\b)/i;
+const FRONT_CAM_RE = /\b(front|frontal|user|selfie|truedepth|facetime)\b/i;
+const BACK_CAM_RE = /\b(back|rear|traseir[ao]|environment|world)\b/i;
+const SECONDARY_BACK_CAM_RE = /\b(telephoto|teleobjetiva|macro|depth|profundidade|infrared|mono|bokeh)\b/i;
+
+function isUltraWideCameraLabel(label) {
+  return ULTRA_WIDE_CAM_RE.test(String(label || ''));
+}
+
+function scoreRearMainCamera(device) {
+  const label = String(device?.label || '');
+  if (!label) return -1000;
+  if (FRONT_CAM_RE.test(label) || isUltraWideCameraLabel(label)) return -1000;
+  let score = 0;
+  if (BACK_CAM_RE.test(label)) score += 100;
+  if (SECONDARY_BACK_CAM_RE.test(label)) score -= 60;
+  if (/\b(camera2\s*0|wide|grande[\s-]*angular|dual|dupla|triple|tripla|main|principal|standard|padr[aã]o)\b/i.test(label)) score += 25;
+  if (/^(back|rear|câmera traseira|camera traseira)\b/i.test(label.trim())) score += 15;
+  return score;
+}
+
+async function findPreferredMainRearDevice(mediaStream) {
+  if (!mediaStream || !navigator.mediaDevices || typeof navigator.mediaDevices.enumerateDevices !== 'function') {
+    return null;
+  }
+  const track = mediaStream.getVideoTracks()[0];
+  if (!track) return null;
+  const activeId = track.getSettings?.()?.deviceId || '';
+  let activeLabel = String(track.label || '');
+
+  const devices = await navigator.mediaDevices.enumerateDevices();
+  const videoInputs = devices.filter((d) => d.kind === 'videoinput' && d.deviceId && !brokenDeviceIds.has(d.deviceId));
+  if (videoInputs.length < 2) return null;
+
+  if (!activeLabel && activeId) {
+    const matched = videoInputs.find((d) => d.deviceId === activeId);
+    if (matched?.label) activeLabel = String(matched.label);
+  }
+
+  // Safari iOS retorna label vazio antes da permissão; só troca após permissão
+  // e somente se a lente ativa indicar explicitamente ultra-wide / 0.5x.
+  if (!isUltraWideCameraLabel(activeLabel)) return null;
+
+  let best = null;
+  let bestScore = -1;
+  for (const d of videoInputs) {
+    if (d.deviceId === activeId) continue;
+    const score = scoreRearMainCamera(d);
+    if (score > bestScore) {
+      bestScore = score;
+      best = d;
+    }
+  }
+  return best && bestScore >= 40 ? best.deviceId : null;
+}
+
+function clampZoomValue(val, cap) {
+  let target = Math.min(cap.max, Math.max(cap.min, val));
+  if (cap.step > 0) {
+    target = cap.min + Math.round((target - cap.min) / cap.step) * cap.step;
+  }
+  return Number(Math.min(cap.max, Math.max(cap.min, target)).toFixed(2));
+}
+
+function formatZoomLabel(val) {
+  const rounded = Number(Number(val).toFixed(1));
+  return `Zoom: ${rounded}x`;
+}
+
+function setCamBadgeText(text) {
+  if (text === lastCamBadgeText) return;
+  lastCamBadgeText = text;
+  const el = $('camBadge');
+  if (el) el.textContent = text;
+}
+
+function showFocusRing(x, y) {
+  const ring = $('camFocusRing');
+  if (!ring) return;
+  ring.style.left = `${Math.round(x)}px`;
+  ring.style.top = `${Math.round(y)}px`;
+  ring.classList.remove('active');
+  void ring.offsetWidth;
+  ring.classList.add('active');
+  if (focusRingTimer) clearTimeout(focusRingTimer);
+  focusRingTimer = setTimeout(() => {
+    focusRingTimer = null;
+    ring.classList.remove('active');
+  }, 750);
+}
+
+function mapTapToVideoNormalized(rx, ry, rectW, rectH, video) {
+  const ex = Math.min(1, Math.max(0, rx / rectW));
+  const ey = Math.min(1, Math.max(0, ry / rectH));
+  const vw = video?.videoWidth || 0;
+  const vh = video?.videoHeight || 0;
+  if (!vw || !vh || !rectW || !rectH) {
+    return { x: Number(ex.toFixed(3)), y: Number(ey.toFixed(3)) };
+  }
+  const videoAspect = vw / vh;
+  const elemAspect = rectW / rectH;
+  let visW = vw;
+  let visH = vh;
+  if (videoAspect > elemAspect) {
+    visH = vh;
+    visW = vh * elemAspect;
+  } else {
+    visW = vw;
+    visH = vw / elemAspect;
+  }
+  const visX = (vw - visW) / 2;
+  const visY = (vh - visH) / 2;
+  const nx = Math.min(1, Math.max(0, (visX + ex * visW) / vw));
+  const ny = Math.min(1, Math.max(0, (visY + ey * visH) / vh));
+  return { x: Number(nx.toFixed(3)), y: Number(ny.toFixed(3)) };
+}
+
+async function handleCameraTapToFocus(ev) {
+  if (pendingResumeHandler || !stream || isStartingCam) return;
+  const wrap = $('camWrap');
+  if (!wrap) return;
+  const now = Date.now();
+  if (now - lastFocusTapMs < 350) return;
+  lastFocusTapMs = now;
+
+  const rect = wrap.getBoundingClientRect();
+  if (!rect.width || !rect.height) return;
+  const rx = Math.min(rect.width, Math.max(0, ev.clientX - rect.left));
+  const ry = Math.min(rect.height, Math.max(0, ev.clientY - rect.top));
+  showFocusRing(rx, ry);
+
+  const track = stream.getVideoTracks()[0];
+  if (!track || typeof track.applyConstraints !== 'function') return;
+  const mySession = camSessionSeq;
+
+  try {
+    const caps = typeof track.getCapabilities === 'function' ? (track.getCapabilities() || {}) : {};
+    const supported = (navigator.mediaDevices && typeof navigator.mediaDevices.getSupportedConstraints === 'function')
+      ? (navigator.mediaDevices.getSupportedConstraints() || {})
+      : {};
+    const pt = mapTapToVideoNormalized(rx, ry, rect.width, rect.height, $('camera'));
+    const focusModes = Array.isArray(caps.focusMode) ? caps.focusMode : [];
+    const canPoi = Boolean(supported.pointsOfInterest || caps.pointsOfInterest);
+    const hasSingleShot = focusModes.includes('single-shot');
+    const hasContinuous = focusModes.includes('continuous');
+
+    let appliedCombined = false;
+    if (canPoi && hasSingleShot) {
+      try {
+        await track.applyConstraints({
+          advanced: [{ pointsOfInterest: [{ x: pt.x, y: pt.y }], focusMode: 'single-shot' }]
+        });
+        appliedCombined = true;
+      } catch {}
+    }
+    if (mySession !== camSessionSeq || !stream) return;
+
+    if (!appliedCombined) {
+      if (canPoi) {
+        try {
+          await track.applyConstraints({ advanced: [{ pointsOfInterest: [{ x: pt.x, y: pt.y }] }] });
+        } catch {}
+        if (mySession !== camSessionSeq || !stream) return;
+      }
+      if (hasSingleShot) {
+        try {
+          await track.applyConstraints({ advanced: [{ focusMode: 'single-shot' }] });
+        } catch {}
+        if (mySession !== camSessionSeq || !stream) return;
+      } else if (hasContinuous) {
+        try {
+          await track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] });
+        } catch {}
+      }
+    }
+
+    if (hasSingleShot) {
+      if (focusRestoreTimer) clearTimeout(focusRestoreTimer);
+      if (hasContinuous) {
+        focusRestoreTimer = setTimeout(() => {
+          focusRestoreTimer = null;
+          if (mySession !== camSessionSeq || !stream) return;
+          const activeTrack = stream.getVideoTracks()[0];
+          if (activeTrack && activeTrack === track) {
+            activeTrack.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => {});
+          }
+        }, 900);
+      }
+    }
+  } catch {}
+}
 
 function clearPendingResume() {
   if (pendingResumeHandler) {
@@ -2460,11 +3114,14 @@ function configureCameraModeUI() {
 async function openVideoStream(deviceId = null) {
   const attempts = [];
   if (deviceId) {
+    attempts.push({ video: { deviceId: { exact: deviceId }, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false, isTargetDevice: true });
     attempts.push({ video: { deviceId: { exact: deviceId }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false, isTargetDevice: true });
     attempts.push({ video: { deviceId: { exact: deviceId } }, audio: false, isTargetDevice: true });
+    attempts.push({ video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false, isTargetDevice: false });
     attempts.push({ video: { facingMode: { ideal: 'environment' } }, audio: false, isTargetDevice: false });
     attempts.push({ video: true, audio: false, isTargetDevice: false });
   } else {
+    attempts.push({ video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false, isTargetDevice: false });
     attempts.push({ video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false, isTargetDevice: false });
     attempts.push({ video: { facingMode: 'environment' }, audio: false, isTargetDevice: false });
     attempts.push({ video: true, audio: false, isTargetDevice: false });
@@ -2528,6 +3185,8 @@ async function setupCameraTrackTools(mediaStream, requestedDeviceId = null) {
   torchOn = false;
   zoomActive = false;
   zoomCap = null;
+  zoomSteps = [];
+  zoomStepIdx = 0;
   $('torchBtn').classList.add('hidden');
   $('zoomBtn').classList.add('hidden');
   $('switchCamBtn').classList.add('hidden');
@@ -2546,11 +3205,29 @@ async function setupCameraTrackTools(mediaStream, requestedDeviceId = null) {
         $('torchBtn').classList.remove('hidden');
         hasTools = true;
       }
-      if (caps.zoom && typeof caps.zoom.min === 'number' && typeof caps.zoom.max === 'number' && caps.zoom.max >= Math.max(1.5, caps.zoom.min + 0.5)) {
+      if (caps.zoom && typeof caps.zoom.min === 'number' && typeof caps.zoom.max === 'number' && caps.zoom.max >= Math.max(1.5, caps.zoom.min + 0.3)) {
         zoomCap = caps.zoom;
-        $('zoomBtn').textContent = 'Zoom: 1x';
-        $('zoomBtn').classList.remove('hidden');
-        hasTools = true;
+        const rawSteps = [Math.max(zoomCap.min, 1), 1.5];
+        if (zoomCap.max >= 2) rawSteps.push(2);
+        const uniqSteps = [];
+        for (const s of rawSteps) {
+          if (s < zoomCap.min || s > zoomCap.max) continue;
+          const clamped = clampZoomValue(s, zoomCap);
+          if (!uniqSteps.some((v) => Math.abs(v - clamped) < 0.05)) {
+            uniqSteps.push(clamped);
+          }
+        }
+        if (uniqSteps.length >= 2) {
+          zoomSteps = uniqSteps;
+          zoomStepIdx = 0;
+          const curZoom = track.getSettings?.()?.zoom;
+          if (typeof curZoom === 'number' && curZoom < 0.95 && zoomSteps[0] >= 1) {
+            track.applyConstraints({ advanced: [{ zoom: zoomSteps[0] }] }).catch(() => {});
+          }
+          $('zoomBtn').textContent = formatZoomLabel(zoomSteps[0]);
+          $('zoomBtn').classList.remove('hidden');
+          hasTools = true;
+        }
       }
     } catch {}
   }
@@ -2580,6 +3257,9 @@ async function startCamera(deviceId = null) {
   isStartingCam = true;
   const hadStream = Boolean(stream);
   if (hadStream) stopCamera();
+  LiveScanConsensus.reset();
+  BarcodeEngine.resetLiveMode();
+  liveConsensusPending = false;
   const mySession = ++camSessionSeq;
   try {
     $('startCam').disabled = true;
@@ -2588,11 +3268,44 @@ async function startCamera(deviceId = null) {
       if (mySession !== camSessionSeq) return;
     }
     const enginePromise = BarcodeEngine.init().catch(() => {});
-    const acquiredStream = await openVideoStream(deviceId);
+    let effectiveDeviceId = deviceId;
+    let acquiredStream = await openVideoStream(deviceId);
     if (mySession !== camSessionSeq) {
       acquiredStream.getTracks().forEach((t) => t.stop());
       return;
     }
+
+    // Seleção segura da lente traseira principal (iOS Safari e Android multi-lente):
+    // só troca deviceId após permissão se a lente ativa indicar ultra-wide / 0.5x.
+    if (!deviceId) {
+      let betterId = null;
+      try {
+        betterId = await findPreferredMainRearDevice(acquiredStream);
+      } catch {}
+      if (mySession !== camSessionSeq) {
+        acquiredStream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      if (betterId) {
+        acquiredStream.getTracks().forEach((t) => t.stop());
+        acquiredStream = null;
+        await new Promise((r) => setTimeout(r, 120));
+        if (mySession !== camSessionSeq) return;
+        try {
+          acquiredStream = await openVideoStream(betterId);
+          effectiveDeviceId = brokenDeviceIds.has(betterId) ? null : betterId;
+        } catch {
+          brokenDeviceIds.add(betterId);
+          acquiredStream = await openVideoStream(null);
+          effectiveDeviceId = null;
+        }
+        if (mySession !== camSessionSeq) {
+          acquiredStream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+      }
+    }
+
     stream = acquiredStream;
     const vid = $('camera');
     vid.muted = true;
@@ -2629,11 +3342,11 @@ async function startCamera(deviceId = null) {
 
     $('stopCam').disabled = false;
     configureCameraModeUI();
-    await setupCameraTrackTools(stream, deviceId);
+    await setupCameraTrackTools(stream, effectiveDeviceId);
     if (mySession !== camSessionSeq || !stream) return;
 
     if (needsManualPlay) {
-      $('camBadge').textContent = 'Toque na imagem da câmera para iniciar o vídeo';
+      setCamBadgeText('Toque na imagem da câmera para iniciar o vídeo');
       clearPendingResume();
       pendingResumeHandler = async () => {
         if (mySession !== camSessionSeq || !stream) return;
@@ -2642,7 +3355,10 @@ async function startCamera(deviceId = null) {
           await waitForVideoReady(vid, 3000);
           if (mySession !== camSessionSeq || !stream) return;
           clearPendingResume();
-          $('camBadge').textContent = `Alinhe o código na faixa central (${BarcodeEngine.label()})`;
+          LiveScanConsensus.reset();
+          BarcodeEngine.resetLiveMode();
+          liveConsensusPending = false;
+          setCamBadgeText(`Alinhe o código na faixa central (${BarcodeEngine.label()})`);
           scanTick = 0;
           scheduleNextScan();
         } catch {
@@ -2651,7 +3367,10 @@ async function startCamera(deviceId = null) {
       };
       $('camWrap').addEventListener('click', pendingResumeHandler);
     } else {
-      $('camBadge').textContent = `Alinhe o código na faixa central (${BarcodeEngine.label()})`;
+      LiveScanConsensus.reset();
+      BarcodeEngine.resetLiveMode();
+      liveConsensusPending = false;
+      setCamBadgeText(`Alinhe o código na faixa central (${BarcodeEngine.label()})`);
       scanTick = 0;
       scheduleNextScan();
     }
@@ -2683,37 +3402,60 @@ async function startCamera(deviceId = null) {
 function scheduleNextScan() {
   if (!stream) return;
   const session = camSessionSeq;
+  const delayMs = BarcodeEngine.isNativeActive() ? 100 : 120;
   scanTimer = setTimeout(async () => {
     if (!stream || session !== camSessionSeq || isScanningFrame) return;
     isScanningFrame = true;
     try {
-      const prevLabel = BarcodeEngine.label();
-      const code = await BarcodeEngine.detectVideoFrame($('camera'), scanTick++);
+      const rawHit = await BarcodeEngine.detectVideoFrame($('camera'), scanTick++, { confirming: liveConsensusPending });
       if (session !== camSessionSeq || !stream) return;
+
+      // Descarta imediatamente leituras ITF inválidas ou curtas antes do consenso
+      const validHit = BarcodeEngine.validateLiveDetection(rawHit);
+      const consensus = LiveScanConsensus.feed(validHit, Date.now());
+      liveConsensusPending = Boolean(consensus.pending);
       const curLabel = BarcodeEngine.label();
-      if (curLabel !== prevLabel) $('camBadge').textContent = `Alinhe o código na faixa central (${curLabel})`;
-      if (code) {
+
+      if (consensus.confirmed && consensus.confirmed.text) {
+        const confirmedCode = consensus.confirmed.text;
+        liveConsensusPending = false;
         feedbackSuccess();
-        $('code').value = code;
+        $('code').value = confirmedCode;
         stopCamera();
         lookup();
         return;
+      }
+
+      if (consensus.pending) {
+        setCamBadgeText(`Confirmando leitura... mantenha firme (${curLabel})`);
+      } else {
+        setCamBadgeText(`Alinhe o código na faixa central (${curLabel})`);
       }
     } catch {} finally {
       if (session === camSessionSeq) isScanningFrame = false;
     }
     if (session === camSessionSeq && stream) scheduleNextScan();
-  }, 180);
+  }, delayMs);
 }
 
 function stopCamera() {
   camSessionSeq++;
   clearPendingResume();
+  LiveScanConsensus.reset();
+  BarcodeEngine.resetLiveMode();
+  liveConsensusPending = false;
   if (scanTimer) { clearTimeout(scanTimer); scanTimer = null; }
+  if (focusRestoreTimer) { clearTimeout(focusRestoreTimer); focusRestoreTimer = null; }
+  if (focusRingTimer) { clearTimeout(focusRingTimer); focusRingTimer = null; }
+  const ring = $('camFocusRing');
+  if (ring) ring.classList.remove('active');
   isScanningFrame = false;
   torchOn = false;
   zoomActive = false;
   zoomCap = null;
+  zoomSteps = [];
+  zoomStepIdx = 0;
+  lastCamBadgeText = '';
   if (stream) {
     stream.getTracks().forEach((t) => t.stop());
     stream = null;
@@ -2771,6 +3513,8 @@ $('btnTvMode').onclick = () => DashboardRenderer.toggleTvMode();
 $('btnClearSectorFilter').onclick = () => DashboardRenderer.clearSectorFilter();
 $('sectorSort').onchange = (e) => DashboardRenderer.setSectorSort(e.target.value);
 $('sectorFilterInput').oninput = (e) => DashboardRenderer.setSectorSearch(e.target.value);
+$('sectorCards').addEventListener('click', (e) => DashboardRenderer.handleSectorCardClick(e));
+$('scandiskDetail').addEventListener('click', (e) => DashboardRenderer.handleDetailClick(e));
 $('scandiskCanvas').addEventListener('click', (e) => DashboardRenderer.handleCanvasTap(e));
 $('btnScandiskFind').onclick = () => DashboardRenderer.findInMatrix($('scandiskFind').value);
 $('scandiskFind').addEventListener('keydown', (e) => { if (e.key === 'Enter') DashboardRenderer.findInMatrix($('scandiskFind').value); });
@@ -2811,19 +3555,26 @@ $('torchBtn').onclick = async () => {
   }
 };
 
+$('camWrap').addEventListener('click', handleCameraTapToFocus);
+
 $('zoomBtn').onclick = async () => {
   const track = stream?.getVideoTracks()?.[0];
-  if (!track || !zoomCap) return;
+  if (!track || !zoomCap || zoomSteps.length < 2) return;
+  const mySession = camSessionSeq;
+  const prevIdx = zoomStepIdx;
+  const nextIdx = (zoomStepIdx + 1) % zoomSteps.length;
+  const target = zoomSteps[nextIdx];
   try {
-    zoomActive = !zoomActive;
-    let target = zoomActive ? Math.min(zoomCap.max, Math.max(zoomCap.min, 2)) : Math.max(zoomCap.min, 1);
-    if (zoomCap.step > 0) target = zoomCap.min + Math.round((target - zoomCap.min) / zoomCap.step) * zoomCap.step;
-    target = Math.min(zoomCap.max, Math.max(zoomCap.min, target));
     await track.applyConstraints({ advanced: [{ zoom: target }] });
-    $('zoomBtn').textContent = zoomActive ? `Zoom: ${Number(target.toFixed(1))}x` : 'Zoom: 1x';
+    if (mySession !== camSessionSeq || !stream) return;
+    zoomStepIdx = nextIdx;
+    zoomActive = zoomStepIdx > 0;
+    $('zoomBtn').textContent = formatZoomLabel(target);
   } catch {
-    zoomActive = false;
-    $('zoomBtn').textContent = 'Zoom: 1x';
+    if (mySession !== camSessionSeq || !stream) return;
+    zoomStepIdx = prevIdx;
+    zoomActive = zoomStepIdx > 0;
+    $('zoomBtn').textContent = formatZoomLabel(zoomSteps[zoomStepIdx] || 1);
     toast('Não foi possível ajustar o zoom neste aparelho.');
   }
 };
@@ -2883,21 +3634,24 @@ $('importInput').onchange = async (e) => {
   }
 };
 
-$('search').oninput = () => {
+let searchDebounceTimer = null;
+
+function runAssetSearch() {
   const rawQ = $('search').value.trim();
-  const q = rawQ.toLocaleLowerCase('pt-BR');
-  if (q.length < 3) {
+  if (rawQ.length < 3) {
     $('searchResults').textContent = 'Digite pelo menos 3 caracteres.';
     return;
   }
+  const q = normalizeSearchText(rawQ);
   const digQ = rawQ.replace(/\D/g, '');
   const no11Q = digQ.startsWith('11') && digQ.length > 4 ? digQ.slice(2) : '';
-  const found = BASE.filter((a) => {
-    const pl = a.PLAQUETA.toLocaleLowerCase('pt-BR');
-    const bem = a.BEM.toLocaleLowerCase('pt-BR');
-    const cod = String(a.CODIGO || '');
-    return pl.includes(q) || bem.includes(q) || cod.includes(q) || (no11Q && pl.includes(no11Q));
-  }).slice(0, 12);
+  const found = [];
+  for (let i = 0; i < BASE.length && found.length < 12; i++) {
+    const a = BASE[i];
+    if (a._q.includes(q) || (no11Q && a.PLAQUETA.includes(no11Q))) {
+      found.push(a);
+    }
+  }
 
   $('searchResults').innerHTML = found.length ? found.map((a, i) => `<div class="asset">
     <strong>${safe(a.PLAQUETA)} · ${safe(a.BEM)}</strong>
@@ -2965,6 +3719,22 @@ $('search').oninput = () => {
       }
     };
   });
+}
+
+$('search').oninput = () => {
+  if (searchDebounceTimer) {
+    clearTimeout(searchDebounceTimer);
+    searchDebounceTimer = null;
+  }
+  const rawQ = $('search').value.trim();
+  if (rawQ.length < 3) {
+    $('searchResults').textContent = 'Digite pelo menos 3 caracteres.';
+    return;
+  }
+  searchDebounceTimer = setTimeout(() => {
+    searchDebounceTimer = null;
+    runAssetSearch();
+  }, 150);
 };
 
 window.addEventListener('online', () => {

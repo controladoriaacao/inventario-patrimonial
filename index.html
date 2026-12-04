@@ -69,12 +69,16 @@ details.conn-box[open] summary{margin-bottom:10px;padding-bottom:8px;border-bott
 .session-bar-actions{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
 .progress-track{width:100%;height:12px;background:#e4eeea;border-radius:99px;overflow:hidden;margin:8px 0}
 .progress-fill{height:100%;background:#146b55;width:0%;transition:width .3s ease}
-.cam-wrap{position:relative;width:100%;border-radius:12px;overflow:hidden;background:#10201c;margin-bottom:10px;min-height:240px;aspect-ratio:4/3;max-height:340px}
+.cam-wrap{position:relative;width:100%;border-radius:12px;overflow:hidden;background:#10201c;margin-bottom:10px;min-height:240px;aspect-ratio:4/3;max-height:340px;cursor:pointer;touch-action:manipulation;-webkit-tap-highlight-color:transparent}
 #camera{width:100%;height:100%;object-fit:cover;display:block}
 .cam-guide{position:absolute;inset:0;pointer-events:none;display:flex;align-items:center;justify-content:center}
-.cam-box{width:84%;height:42%;border:2px solid #59e3b5;border-radius:10px;box-shadow:0 0 0 9999px rgba(8,22,19,.45);position:relative}
+.cam-box{width:86%;height:30%;border:2px solid #59e3b5;border-radius:10px;box-shadow:0 0 0 9999px rgba(8,22,19,.45);position:relative}
 .cam-box::after{content:'';position:absolute;left:6%;right:6%;top:50%;height:2px;background:rgba(255,75,75,.85);box-shadow:0 0 6px #ff4b4b}
-.cam-badge{position:absolute;left:10px;right:10px;bottom:8px;background:rgba(12,32,27,.78);color:#fff;font-size:11px;padding:5px 9px;border-radius:8px;text-align:center}
+.cam-focus-hint{position:absolute;top:8px;right:8px;pointer-events:none;background:rgba(12,32,27,.62);color:rgba(255,255,255,.88);font-size:10px;font-weight:600;padding:3px 7px;border-radius:99px;letter-spacing:.02em}
+.cam-focus-ring{position:absolute;width:54px;height:54px;margin-left:-27px;margin-top:-27px;border:2px solid #59e3b5;border-radius:50%;box-shadow:0 0 0 1px rgba(12,32,27,.45),0 0 10px rgba(89,227,181,.45);pointer-events:none;opacity:0;transform:scale(1.25)}
+.cam-focus-ring.active{animation:camFocusPulse .72s ease-out forwards}
+@keyframes camFocusPulse{0%{opacity:.95;transform:scale(1.28)}35%{opacity:1;transform:scale(.94)}100%{opacity:0;transform:scale(1)}}
+.cam-badge{position:absolute;left:10px;right:10px;bottom:8px;background:rgba(12,32,27,.78);color:#fff;font-size:11px;padding:5px 9px;border-radius:8px;text-align:center;pointer-events:none}
 .cam-tools{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px}.cam-tools>*{flex:1;min-width:100px}
 .asset{background:#f6f9f8;border:1px solid #e0e9e6;padding:11px;border-radius:10px;margin-top:10px}
 .asset strong{display:block;margin-bottom:3px}
@@ -276,6 +280,8 @@ body.tv-mode .sector-list{max-height:58vh}
       <div id="camWrap" class="cam-wrap hidden">
         <video id="camera" autoplay playsinline webkit-playsinline muted></video>
         <div class="cam-guide"><div class="cam-box"></div></div>
+        <div class="cam-focus-hint" aria-hidden="true">Toque para focar</div>
+        <div id="camFocusRing" class="cam-focus-ring" aria-hidden="true"></div>
         <div id="camBadge" class="cam-badge">Alinhe o código de barras na faixa central</div>
       </div>
       <div id="camTools" class="cam-tools hidden">
