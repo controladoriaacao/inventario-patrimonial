@@ -125,6 +125,19 @@ footer{font-size:11px;color:#63756f;text-align:center;padding:8px 12px 24px}
 .scandisk-search{display:flex;gap:6px;margin-bottom:8px}
 .scandisk-search input{min-height:38px;padding:8px 10px;font-size:14px}
 .scandisk-search button{min-height:38px;padding:8px 12px;font-size:13px;white-space:nowrap}
+.sesa-thermo-head{display:flex;justify-content:space-between;align-items:baseline;gap:8px;font-size:12px;font-weight:700;color:#78350f}
+.sesa-thermo-bar{width:100%;height:12px;background:#fef3c7;border:1px solid #f59e0b;border-radius:99px;overflow:hidden;margin:6px 0}
+.sesa-thermo-fill{height:100%;background:linear-gradient(90deg,#d97706,#16a34a);width:0%;transition:width .3s ease}
+.sesa-quads{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-top:8px}
+.sesa-quad{background:#fff;border:1px solid #dbe5e1;border-radius:10px;padding:9px}
+.sesa-quad b{display:block;font-size:16px;color:#172b28}
+.sesa-quad span{display:block;font-size:11px;font-weight:700;color:#36534c;margin-bottom:2px}
+.sesa-quad small{display:block;font-size:11px;color:#60736e;line-height:1.3;margin-top:2px}
+.dash-inst-toggle{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:650;color:#174d40;background:#e8f1ee;padding:5px 10px;border-radius:99px;cursor:pointer}
+.dash-inst-toggle input{width:16px;height:16px;min-height:0;margin:0;accent-color:#146b55}
+.sesa-filter-bar{display:flex;gap:5px;flex-wrap:wrap;margin-bottom:8px}
+.sesa-filter-btn{padding:4px 9px;min-height:28px;font-size:11px;border-radius:99px;border:1px solid #cddad6;background:#fff;color:#36534c;font-weight:650}
+.sesa-filter-btn.active{background:#174d40;color:#fff;border-color:#174d40}
 
 /* Modo TV */
 body.tv-mode main{max-width:100%;padding:12px 18px}
@@ -133,8 +146,9 @@ body.tv-mode header{padding:12px 18px}
 body.tv-mode header h1{font-size:26px}
 body.tv-mode .stat b{font-size:30px}
 body.tv-mode .stat span{font-size:13px}
-body.tv-mode #dashPctLabel{font-size:22px}
-body.tv-mode .progress-track{height:16px}
+body.tv-mode .sesa-quad b{font-size:22px}
+body.tv-mode #dashPctLabel,body.tv-mode #dashSesaExtPct{font-size:22px}
+body.tv-mode .progress-track,body.tv-mode .sesa-thermo-bar{height:16px}
 body.tv-mode .sector-list{max-height:58vh}
 
 @media(min-width:650px){
@@ -341,12 +355,12 @@ body.tv-mode .sector-list{max-height:58vh}
     </section>
 
     <section class="card">
-      <h2>3. Resumo e sincronização</h2>
+      <h2>3. Resumo deste aparelho e sincronização</h2>
       <div class="stats">
-        <div class="stat"><b id="countFound">0</b><span>Contados</span></div>
-        <div class="stat"><b id="countNo">0</b><span>Não localizados</span></div>
+        <div class="stat"><b id="countFound">0</b><span>Contados neste aparelho</span></div>
+        <div class="stat"><b id="countNo">0</b><span>Não loc. neste aparelho</span></div>
         <div class="stat"><b id="countPending">0</b><span>Pendentes envio</span></div>
-        <div class="stat"><b id="countAll">...</b><span>Total na base</span></div>
+        <div class="stat"><b id="countAll">...</b><span>Na base do setor</span></div>
       </div>
       <p id="syncInfo" class="hint" style="margin-top:10px">Configure a URL do Google Apps Script para sincronizar com a planilha central.</p>
       <button type="button" class="primary" id="syncNow" style="width:100%;margin-top:6px">Sincronizar com Planilha agora</button>
@@ -411,6 +425,37 @@ body.tv-mode .sector-list{max-height:58vh}
         </div>
 
         <div class="dash-subcard">
+          <div class="sesa-thermo-head">
+            <span>Conciliação SESA &amp; Extravio (897130201)</span>
+            <span id="dashSesaExtPct">0%</span>
+          </div>
+          <div class="sesa-thermo-bar"><div id="dashSesaExtFill" class="sesa-thermo-fill"></div></div>
+          <p id="dashSesaExtHeadline" class="hint" style="margin:2px 0 0">Extravio recuperado: 0 / 10.126 (R$ 0,00)</p>
+          <div class="sesa-quads">
+            <div class="sesa-quad">
+              <span>SESA Patrimonial</span>
+              <b id="dashQPat">0 / 0</b>
+              <small id="dashQPatSub">Confirmados em campo</small>
+            </div>
+            <div class="sesa-quad" style="border-color:#f59e0b;background:#fffbeb">
+              <span>SESA Extravio (897130201)</span>
+              <b id="dashQExt">0 / 0</b>
+              <small id="dashQExtSub">R$ 0,00 recuperados</small>
+            </div>
+            <div class="sesa-quad">
+              <span>Só no MV</span>
+              <b id="dashQMv">0 / 0</b>
+              <small id="dashQMvSub">Sem vínculo SESA</small>
+            </div>
+            <div class="sesa-quad" style="border-color:#c4b5fd;background:#f5f3ff">
+              <span>Só na SESA</span>
+              <b id="dashQSesaOnly">0 / 309</b>
+              <small id="dashQSesaOnlySub">309 pendentes</small>
+            </div>
+          </div>
+        </div>
+
+        <div class="dash-subcard">
           <div class="session-bar" style="margin-bottom:8px">
             <h2 style="margin:0;font-size:15px">Setores (<span id="sectorCountLabel">0</span>)</h2>
             <span class="hint tv-hide">Toque em um setor para dar zoom no ScanDisk</span>
@@ -434,8 +479,14 @@ body.tv-mode .sector-list{max-height:58vh}
       <div class="dash-right">
         <div class="dash-subcard">
           <div class="session-bar" style="margin-bottom:6px">
-            <h2 id="scandiskTitle" style="margin:0;font-size:15px">Matriz ScanDisk — Todos os setores (12.181 bens)</h2>
-            <button type="button" class="secondary btn-sm hidden" id="btnClearSectorFilter">Ver todos</button>
+            <h2 id="scandiskTitle" style="margin:0;font-size:15px">Matriz ScanDisk — Todos os setores (12.208 bens)</h2>
+            <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+              <label class="dash-inst-toggle tv-hide" for="dashToggleInst">
+                <input id="dashToggleInst" type="checkbox">
+                <span>Incluir Instrumentais (8.880)</span>
+              </label>
+              <button type="button" class="secondary btn-sm hidden" id="btnClearSectorFilter">Ver todos</button>
+            </div>
           </div>
 
           <div class="legend-bar">
@@ -444,6 +495,15 @@ body.tv-mode .sector-list{max-height:58vh}
             <button type="button" class="leg-btn" data-status-filter="found"><span class="swatch" style="background:#16a34a"></span>Localizados (<span id="legFound">0</span>)</button>
             <button type="button" class="leg-btn" data-status-filter="missing"><span class="swatch" style="background:#d97706"></span>Não loc. (<span id="legMissing">0</span>)</button>
             <button type="button" class="leg-btn" data-status-filter="notag"><span class="swatch" style="background:#2563eb"></span>Sem Plaqueta (<span id="legNoTag">0</span>)</button>
+            <button type="button" class="leg-btn" data-status-filter="sesa_only"><span class="swatch" style="background:#7c3aed"></span>Só na SESA (<span id="legSesaOnly">0</span>)</button>
+          </div>
+
+          <div class="sesa-filter-bar tv-hide">
+            <button type="button" class="sesa-filter-btn active" data-sesa-filter="all">SESA: Todos</button>
+            <button type="button" class="sesa-filter-btn" data-sesa-filter="C">Extravio SESA (897130201)</button>
+            <button type="button" class="sesa-filter-btn" data-sesa-filter="P">Patrimonial SESA</button>
+            <button type="button" class="sesa-filter-btn" data-sesa-filter="N">Só no MV</button>
+            <button type="button" class="sesa-filter-btn" data-sesa-filter="sesa_only">Só na SESA (309)</button>
           </div>
 
           <div class="scandisk-search tv-hide">

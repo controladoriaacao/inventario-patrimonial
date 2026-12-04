@@ -38,6 +38,10 @@ const instExactIndex = new Map();
 const instBySesa11121Index = new Map();
 const instBySuffixIndex = new Map();
 const instNumeric12Index = new Map();
+const instNumeric12IntIndex = new Map();
+const regularCountBySector = new Map();
+const instCountBySector = new Map();
+const AUTO_INST_SECTORS = new Set(['CENTRAL DE MAT ESTERILIZADOS', 'CENTRO CIRURGICO E RPA']);
 let activeAsset = null;
 let toastTimer = null;
 
@@ -148,8 +152,12 @@ function buildCatalogIndexes(rows) {
   regularExactIndex.clear();
   regularNumericIndex.clear();
   regularIntIndex.clear();
+  regularCountBySector.clear();
 
   for (const a of BASE) {
+    if (a.SETOR) {
+      regularCountBySector.set(a.SETOR, (regularCountBySector.get(a.SETOR) || 0) + 1);
+    }
     if (a.SETOR && a.LOCALIDADE) {
       if (!localitiesBySector.has(a.SETOR)) localitiesBySector.set(a.SETOR, new Set());
       localitiesBySector.get(a.SETOR).add(a.LOCALIDADE);
@@ -251,8 +259,13 @@ function buildInstIndexes(rows) {
   instBySesa11121Index.clear();
   instBySuffixIndex.clear();
   instNumeric12Index.clear();
+  instNumeric12IntIndex.clear();
+  instCountBySector.clear();
 
   for (const a of INST_BASE) {
+    if (a.SETOR) {
+      instCountBySector.set(a.SETOR, (instCountBySector.get(a.SETOR) || 0) + 1);
+    }
     const raw = a.PLAQUETA;
     const up = raw.toUpperCase();
     if (up) pushIndex(instExactIndex, up, a);
@@ -263,6 +276,7 @@ function buildInstIndexes(rows) {
     } else if (/^\d+$/.test(raw)) {
       pushIndex(instNumeric12Index, raw, a);
       if (raw.length < 12) pushIndex(instNumeric12Index, raw.padStart(12, '0'), a);
+      pushIndex(instNumeric12IntIndex, stripLeadingZeros(raw), a);
     }
 
     if (a.SESA_PAT) {
@@ -278,11 +292,71 @@ function buildInstIndexes(rows) {
   }
 }
 
+function updateSectorBaseCounter() {
+  const el = $('countAll');
+  if (!el) return;
+  const sec = $('sector')?.value?.trim() || '';
+  if (!sec) {
+    el.textContent = BASE.length.toLocaleString('pt-BR');
+    return;
+  }
+  const regCnt = regularCountBySector.get(sec) || 0;
+  const instCnt = (instModeEnabled && instLoaded) ? (instCountBySector.get(sec) || 0) : 0;
+  el.textContent = (regCnt + instCnt).toLocaleString('pt-BR');
+}
+
+function syncAutoInstModeForSector(sectorName) {
+  const sec = String(sectorName || '').trim();
+  const isAuto = AUTO_INST_SECTORS.has(sec);
+  instModeEnabled = isAuto;
+  const toggleEl = $('toggleInstrumentais');
+  if (toggleEl) toggleEl.checked = isAuto;
+  const stEl = $('instModeStatus');
+
+  if (isAuto) {
+    if (stEl) stEl.textContent = instLoaded ? 'Ativado automaticamente para este setor' : 'Ativado automaticamente (carregando...)';
+    updateSectorBaseCounter();
+    ensureInstrumentaisLoaded().then(() => {
+      if ($('sector')?.value?.trim() === sec && instModeEnabled && $('instModeStatus')) {
+        $('instModeStatus').textContent = 'Ativado automaticamente para este setor';
+      }
+      updateSectorBaseCounter();
+    }).catch(() => {});
+  } else {
+    if (stEl) stEl.textContent = instLoaded ? `${INST_BASE.length.toLocaleString('pt-BR')} em cache` : 'sob demanda';
+    updateSectorBaseCounter();
+  }
+}
+
+function isPureNumericNon11121(rawInput) {
+  const clean = String(rawInput ?? '').trim().toUpperCase();
+  if (!clean || /[A-Z]/.test(clean) || /^INST-/i.test(clean)) return '';
+  const d = clean.replace(/\D/g, '');
+  if (!d || /^11121\d{9}$/.test(d)) return '';
+  return d;
+}
+
+function lookupNumericInstOnly(rawInput) {
+  const d = isPureNumericNon11121(rawInput);
+  if (!d) return { matches: [], keyUsed: '' };
+  const cand = (d.startsWith('11') && d.length > 2) ? d.slice(2) : d;
+  if (instNumeric12Index.has(cand)) return { matches: instNumeric12Index.get(cand), keyUsed: cand };
+  if (cand.length < 12) {
+    const pad12 = cand.padStart(12, '0');
+    if (instNumeric12Index.has(pad12)) return { matches: instNumeric12Index.get(pad12), keyUsed: pad12 };
+  }
+  const stripped = stripLeadingZeros(cand);
+  if (instNumeric12IntIndex.has(stripped)) return { matches: instNumeric12IntIndex.get(stripped), keyUsed: cand };
+  return { matches: [], keyUsed: cand };
+}
+
 async function ensureInstrumentaisLoaded() {
   if (instLoaded) return INST_BASE;
   if (instLoadingPromise) return instLoadingPromise;
   const stEl = $('instModeStatus');
-  if (stEl) stEl.textContent = 'carregando 8.880...';
+  if (stEl && !stEl.textContent.includes('Ativado automaticamente')) {
+    stEl.textContent = 'carregando 8.880...';
+  }
   instLoadingPromise = (async () => {
     try {
       const res = await fetch('./instrumentais.json');
@@ -291,7 +365,16 @@ async function ensureInstrumentaisLoaded() {
       const rows = Array.isArray(data?.rows) ? data.rows : [];
       buildInstIndexes(rows);
       instLoaded = true;
-      if (stEl) stEl.textContent = `${INST_BASE.length.toLocaleString('pt-BR')} carregados`;
+      if (stEl) {
+        const curSec = $('sector')?.value?.trim() || '';
+        stEl.textContent = (instModeEnabled && AUTO_INST_SECTORS.has(curSec))
+          ? 'Ativado automaticamente para este setor'
+          : `${INST_BASE.length.toLocaleString('pt-BR')} carregados`;
+      }
+      updateSectorBaseCounter();
+      if (typeof DashboardRenderer !== 'undefined' && typeof DashboardRenderer.onInstLoaded === 'function') {
+        DashboardRenderer.onInstLoaded();
+      }
       return INST_BASE;
     } catch (err) {
       instLoadingPromise = null;
@@ -941,6 +1024,7 @@ const GpsService = (() => {
 // ============================================================================
 const DashboardRenderer = (() => {
   let catalogSorted = [];
+  let instSorted = [];
   let lastApiData = null;
   let dataSig = '';
   let hasRendered = false;
@@ -948,16 +1032,41 @@ const DashboardRenderer = (() => {
   let foundSet = new Set();
   let divergentSet = new Set();
   let missingSet = new Set();
+  let instFoundSet = new Set();
+  let instDivergentSet = new Set();
+  let instMissingSet = new Set();
+  let sesaOnlyFoundSet = new Set();
   let noTagItems = [];
 
+  let includeInstrumentais = false;
+  let sesaFilter = 'all'; // all | C | P | N | sesa_only
   let selectedSector = '';
-  let statusFilter = 'all'; // all | pending | found | missing | notag
+  let statusFilter = 'all'; // all | pending | found | missing | notag | sesa_only
   let sectorSort = 'pct_asc';
   let sectorSearch = '';
   let selectedCodigo = '';
   let renderedItems = [];
   let gridLayout = { cols: 1, cell: 8, gap: 2, pad: 4 };
   let isTvMode = false;
+
+  function parseCodeSet(csvVal, arrFallback) {
+    if (typeof csvVal === 'string') {
+      return new Set(csvVal ? csvVal.split(',').filter(Boolean) : []);
+    }
+    return new Set((Array.isArray(arrFallback) ? arrFallback : []).map((x) => String(x)));
+  }
+
+  function hashStr(s) {
+    if (!s) return '0:0';
+    let h1 = 2166136261;
+    let h2 = 0;
+    for (let i = 0; i < s.length; i++) {
+      const c = s.charCodeAt(i);
+      h1 = Math.imul(h1 ^ c, 16777619);
+      h2 = Math.imul(h2 + c + 1, 31);
+    }
+    return `${s.length}:${h1 >>> 0}:${h2 >>> 0}`;
+  }
 
   function hashList(arr, toStr) {
     if (!Array.isArray(arr) || !arr.length) return '0:0:0';
@@ -993,12 +1102,19 @@ const DashboardRenderer = (() => {
       t.totalDivergente ?? '',
       t.totalMissing ?? '',
       t.totalPending ?? '',
+      t.totalInstCounted ?? '',
+      t.totalInstMissing ?? '',
+      t.totalSesaOnly ?? '',
       t.totalEvents ?? '',
       t.activeWorkers ?? '',
       t.totalConferido ?? '',
-      hashList(apiData.foundCodes),
-      hashList(apiData.divergentCodes),
-      hashList(apiData.missingCodes),
+      typeof apiData.foundCsv === 'string' ? hashStr(apiData.foundCsv) : hashList(apiData.foundCodes),
+      typeof apiData.divergentCsv === 'string' ? hashStr(apiData.divergentCsv) : hashList(apiData.divergentCodes),
+      typeof apiData.missingCsv === 'string' ? hashStr(apiData.missingCsv) : hashList(apiData.missingCodes),
+      typeof apiData.instFoundCsv === 'string' ? hashStr(apiData.instFoundCsv) : '',
+      typeof apiData.instDivergentCsv === 'string' ? hashStr(apiData.instDivergentCsv) : '',
+      typeof apiData.instMissingCsv === 'string' ? hashStr(apiData.instMissingCsv) : '',
+      typeof apiData.sesaOnlyFoundCsv === 'string' ? hashStr(apiData.sesaOnlyFoundCsv) : hashList(apiData.sesaOnlyFoundCodes),
       hashList(apiData.noTagItems, (x) =>
         `${x?.tempCode || ''}|${x?.setor || ''}|${x?.descricao || ''}|${x?.conservacao || ''}|${x?.observacao || ''}|${x?.worker || ''}|${x?.datetime || ''}|${x?.sessionCode || ''}`
       ),
@@ -1008,25 +1124,47 @@ const DashboardRenderer = (() => {
     ].join('\x1f');
   }
 
-  function onCatalogReady() {
-    catalogSorted = [...BASE].sort((a, b) => {
+  function sortAssetsBySectorAndPlaqueta(arr) {
+    return [...arr].sort((a, b) => {
       const sCmp = a.SETOR.localeCompare(b.SETOR, 'pt-BR');
       if (sCmp !== 0) return sCmp;
       return a.PLAQUETA.localeCompare(b.PLAQUETA, 'pt-BR');
     });
+  }
+
+  function onCatalogReady() {
+    catalogSorted = sortAssetsBySectorAndPlaqueta(BASE);
+    if (instLoaded && INST_BASE.length) instSorted = sortAssetsBySectorAndPlaqueta(INST_BASE);
     sectorStatsCache = null;
     if (lastApiData) renderAll();
   }
 
-  function getItemStatus(codStr) {
+  function onInstLoaded() {
+    instSorted = sortAssetsBySectorAndPlaqueta(INST_BASE);
+    sectorStatsCache = null;
+    if (lastApiData && includeInstrumentais) renderAll();
+  }
+
+  function getItemStatus(codStr, isInst = false) {
+    if (isInst) {
+      if (instFoundSet.has(codStr)) return 'found';
+      if (instDivergentSet.has(codStr)) return 'divergent';
+      if (instMissingSet.has(codStr)) return 'missing';
+      return 'pending';
+    }
     if (foundSet.has(codStr)) return 'found';
     if (divergentSet.has(codStr)) return 'divergent';
     if (missingSet.has(codStr)) return 'missing';
+    if (instFoundSet.has(codStr)) return 'found';
+    if (instDivergentSet.has(codStr)) return 'divergent';
+    if (instMissingSet.has(codStr)) return 'missing';
     return 'pending';
   }
 
   function getStatusText(st) {
     if (st === 'notag') return 'Sem Plaqueta (Sobra Física)';
+    if (st === 'sesa_only') return 'Só na SESA (Localizado)';
+    if (st === 'sesa_only_pend') return 'Só na SESA (Pendente)';
     if (st === 'found') return 'Conferido';
     if (st === 'divergent') return 'Com divergência';
     if (st === 'missing') return 'Não localizado';
@@ -1035,9 +1173,23 @@ const DashboardRenderer = (() => {
 
   function getStatusPillClass(st) {
     if (st === 'notag') return 'info';
+    if (st === 'sesa_only' || st === 'sesa_only_pend') return 'sesa-only';
     if (st === 'found') return 'ok';
     if (st === 'divergent' || st === 'missing') return 'warn';
     return 'err';
+  }
+
+  function getSesaDedupKey(a) {
+    if (a.SESA_PAT) return a.SESA_PAT;
+    if (/^\d{12}$/.test(a.PLAQUETA)) return `11${a.PLAQUETA}`;
+    return a.PLAQUETA || a.CODIGO;
+  }
+
+  function getActiveOfficialList() {
+    if (includeInstrumentais && instSorted.length) {
+      return catalogSorted.concat(instSorted);
+    }
+    return catalogSorted;
   }
 
   function renderSessionBanner(apiData) {
@@ -1070,9 +1222,13 @@ const DashboardRenderer = (() => {
     }
     dataSig = nextSig;
     sectorStatsCache = null;
-    foundSet = new Set((apiData.foundCodes || []).map((x) => String(x)));
-    divergentSet = new Set((apiData.divergentCodes || []).map((x) => String(x)));
-    missingSet = new Set((apiData.missingCodes || []).map((x) => String(x)));
+    foundSet = parseCodeSet(apiData.foundCsv, apiData.foundCodes);
+    divergentSet = parseCodeSet(apiData.divergentCsv, apiData.divergentCodes);
+    missingSet = parseCodeSet(apiData.missingCsv, apiData.missingCodes);
+    instFoundSet = parseCodeSet(apiData.instFoundCsv, apiData.instFoundCodes);
+    instDivergentSet = parseCodeSet(apiData.instDivergentCsv, apiData.instDivergentCodes);
+    instMissingSet = parseCodeSet(apiData.instMissingCsv, apiData.instMissingCodes);
+    sesaOnlyFoundSet = parseCodeSet(apiData.sesaOnlyFoundCsv, apiData.sesaOnlyFoundCodes);
     noTagItems = (Array.isArray(apiData.noTagItems) ? apiData.noTagItems : []).map((x) => ({
       _isNoTag: true,
       CODIGO: String(x.tempCode || '').trim(),
@@ -1086,8 +1242,78 @@ const DashboardRenderer = (() => {
       DATETIME: String(x.datetime || '').trim(),
       SESSION_CODE: String(x.sessionCode || '').trim()
     }));
+
+    const hasInstActivity = (instFoundSet.size + instDivergentSet.size + instMissingSet.size) > 0;
+    if (hasInstActivity && !instLoaded) {
+      ensureInstrumentaisLoaded().catch(() => {});
+    }
+
     renderAll();
     return true;
+  }
+
+  function renderSesaPanel() {
+    if (!catalogSorted.length) return;
+    const scopeList = getActiveOfficialList();
+
+    // Anti-dupla-contagem financeira: deduplica por SESA_PAT (14 dígitos)
+    const patMap = new Map();
+    const extMap = new Map();
+    let mvOnlyBase = 0;
+    let mvOnlyFound = 0;
+
+    for (const a of scopeList) {
+      const cod = String(a.CODIGO);
+      const st = getItemStatus(cod, a._source === 'inst');
+      const isLocated = (st === 'found' || st === 'divergent');
+
+      if (a.SESA_STATUS === 'N') {
+        mvOnlyBase++;
+        if (isLocated) mvOnlyFound++;
+        continue;
+      }
+
+      const key = getSesaDedupKey(a);
+      const targetMap = a.SESA_STATUS === 'P' ? patMap : extMap;
+      let entry = targetMap.get(key);
+      if (!entry) {
+        entry = { val: Number(a.VALOR_BRUTO || 0) || 0, found: false };
+        targetMap.set(key, entry);
+      }
+      if (isLocated) entry.found = true;
+    }
+
+    let patBase = 0, patFound = 0;
+    patMap.forEach((e) => { patBase++; if (e.found) patFound++; });
+
+    let extBase = 0, extFound = 0, extValBase = 0, extValFound = 0;
+    extMap.forEach((e) => {
+      extBase++;
+      extValBase += e.val;
+      if (e.found) {
+        extFound++;
+        extValFound += e.val;
+      }
+    });
+
+    const sesaOnlyBase = SESA_ONLY.length || Number(CATALOG_META?.sesaOnlyTotal || 309);
+    const sesaOnlyFound = sesaOnlyFoundSet.size;
+    const extPct = extBase > 0 ? Math.round((extFound / extBase) * 1000) / 10 : 0;
+
+    const brl = (v) => Number(v || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+    $('dashSesaExtPct').textContent = `${extPct.toLocaleString('pt-BR')}%`;
+    $('dashSesaExtFill').style.width = `${Math.min(100, Math.max(0, extPct))}%`;
+    $('dashSesaExtHeadline').textContent =
+      `Extravio recuperado: ${extFound.toLocaleString('pt-BR')} / ${extBase.toLocaleString('pt-BR')} (${brl(extValFound)} de ${brl(extValBase)})`;
+
+    $('dashQPat').textContent = `${patFound.toLocaleString('pt-BR')} / ${patBase.toLocaleString('pt-BR')}`;
+    $('dashQPatSub').textContent = `${(patBase - patFound).toLocaleString('pt-BR')} pendentes`;
+    $('dashQExt').textContent = `${extFound.toLocaleString('pt-BR')} / ${extBase.toLocaleString('pt-BR')}`;
+    $('dashQExtSub').textContent = `${brl(extValFound)} recuperados`;
+    $('dashQMv').textContent = `${mvOnlyFound.toLocaleString('pt-BR')} / ${mvOnlyBase.toLocaleString('pt-BR')}`;
+    $('dashQMvSub').textContent = `${(mvOnlyBase - mvOnlyFound).toLocaleString('pt-BR')} pendentes`;
+    $('dashQSesaOnly').textContent = `${sesaOnlyFound.toLocaleString('pt-BR')} / ${sesaOnlyBase.toLocaleString('pt-BR')}`;
+    $('dashQSesaOnlySub').textContent = `${Math.max(0, sesaOnlyBase - sesaOnlyFound).toLocaleString('pt-BR')} pendentes`;
   }
 
   function renderAll() {
@@ -1096,6 +1322,7 @@ const DashboardRenderer = (() => {
 
     renderSessionBanner(lastApiData);
 
+    const activeList = getActiveOfficialList();
     let dispTotalBase = Number(t.totalBase || BASE.length || 0);
     let dispConferido = Number(t.totalConferido || 0);
     let dispDivergente = Number(t.totalDivergente || 0);
@@ -1104,26 +1331,23 @@ const DashboardRenderer = (() => {
     let dispPending = Number(t.totalPending || 0);
     let dispPct = Number(t.pctConcluido || 0);
 
-    if (catalogSorted.length > 0) {
-      let regConf = 0;
-      let regDiv = 0;
-      let regMiss = 0;
-      let regPend = 0;
-      for (const a of catalogSorted) {
-        const st = getItemStatus(String(a.CODIGO));
-        if (st === 'found') regConf++;
-        else if (st === 'divergent') regDiv++;
-        else if (st === 'missing') regMiss++;
-        else regPend++;
+    if (activeList.length > 0) {
+      let conf = 0, div = 0, miss = 0, pend = 0;
+      for (const a of activeList) {
+        const st = getItemStatus(String(a.CODIGO), a._source === 'inst');
+        if (st === 'found') conf++;
+        else if (st === 'divergent') div++;
+        else if (st === 'missing') miss++;
+        else pend++;
       }
-      dispTotalBase = catalogSorted.length;
-      dispConferido = regConf;
-      dispDivergente = regDiv;
-      dispCounted = regConf + regDiv;
-      dispMissing = regMiss;
-      dispPending = regPend;
-      const regDone = dispCounted + regMiss;
-      dispPct = dispTotalBase > 0 ? Math.round((regDone / dispTotalBase) * 1000) / 10 : 0;
+      dispTotalBase = activeList.length;
+      dispConferido = conf;
+      dispDivergente = div;
+      dispCounted = conf + div;
+      dispMissing = miss;
+      dispPending = pend;
+      const done = dispCounted + miss;
+      dispPct = dispTotalBase > 0 ? Math.round((done / dispTotalBase) * 1000) / 10 : 0;
     }
 
     $('dashPctLabel').textContent = `${dispPct.toLocaleString('pt-BR')}%`;
@@ -1143,6 +1367,7 @@ const DashboardRenderer = (() => {
       <small>${safe(x.status)} · ${safe(x.foundSector)} · ${safe(x.foundLocality)} · ${safe(x.worker || '—')} · ${safe(x.datetime)}</small>
     </div>`).join('') : 'Nenhuma conferência registrada neste inventário.';
 
+    renderSesaPanel();
     renderSectors();
     renderCanvas();
     if (selectedCodigo) showAssetDetailByCodigo(selectedCodigo, false);
@@ -1152,7 +1377,8 @@ const DashboardRenderer = (() => {
   function getSectorStatsList() {
     if (sectorStatsCache) return sectorStatsCache;
     const map = new Map();
-    for (const a of catalogSorted) {
+    const activeList = getActiveOfficialList();
+    for (const a of activeList) {
       const s = a.SETOR || 'SEM SETOR';
       let stObj = map.get(s);
       if (!stObj) {
@@ -1160,7 +1386,7 @@ const DashboardRenderer = (() => {
         map.set(s, stObj);
       }
       stObj.total++;
-      const st = getItemStatus(String(a.CODIGO));
+      const st = getItemStatus(String(a.CODIGO), a._source === 'inst');
       if (st === 'found' || st === 'divergent') stObj.found++;
       else if (st === 'missing') stObj.missing++;
       else stObj.pending++;
@@ -1253,39 +1479,67 @@ const DashboardRenderer = (() => {
     const wrap = $('scandiskWrap');
     if (!canvas || !wrap || !catalogSorted.length) return;
 
-    const officialItems = selectedSector
-      ? catalogSorted.filter((a) => (a.SETOR || 'SEM SETOR') === selectedSector)
-      : catalogSorted;
-    const sectorNoTag = selectedSector
-      ? noTagItems.filter((a) => (a.SETOR || 'SEM SETOR') === selectedSector)
-      : noTagItems;
-    const combinedItems = officialItems.concat(sectorNoTag);
+    const baseOfficial = getActiveOfficialList();
+    let officialItems = selectedSector
+      ? baseOfficial.filter((a) => (a.SETOR || 'SEM SETOR') === selectedSector)
+      : baseOfficial;
+
+    if (sesaFilter === 'C' || sesaFilter === 'P' || sesaFilter === 'N') {
+      officialItems = officialItems.filter((a) => a.SESA_STATUS === sesaFilter);
+    } else if (sesaFilter === 'sesa_only') {
+      officialItems = [];
+    }
+
+    const sectorSesaOnly = (sesaFilter === 'all' || sesaFilter === 'sesa_only')
+      ? SESA_ONLY.filter((a) => {
+          const inSec = !selectedSector || (a.SETOR || 'BASE SESA') === selectedSector;
+          if (!inSec) return false;
+          return sesaFilter === 'sesa_only' ? true : sesaOnlyFoundSet.has(String(a.CODIGO));
+        })
+      : [];
+
+    const sectorNoTag = (sesaFilter === 'all')
+      ? (selectedSector ? noTagItems.filter((a) => (a.SETOR || 'SEM SETOR') === selectedSector) : noTagItems)
+      : [];
+
+    const combinedItems = officialItems.concat(sectorSesaOnly, sectorNoTag);
 
     let cntPending = 0, cntFound = 0, cntMissing = 0;
     for (const a of officialItems) {
-      const st = getItemStatus(String(a.CODIGO));
+      const st = getItemStatus(String(a.CODIGO), a._source === 'inst');
       if (st === 'found' || st === 'divergent') cntFound++;
       else if (st === 'missing') cntMissing++;
       else cntPending++;
     }
 
+    const sesaOnlyLocCount = sectorSesaOnly.filter((a) => sesaOnlyFoundSet.has(String(a.CODIGO))).length;
     $('legAll').textContent = combinedItems.length.toLocaleString('pt-BR');
     $('legPending').textContent = cntPending.toLocaleString('pt-BR');
     $('legFound').textContent = cntFound.toLocaleString('pt-BR');
     $('legMissing').textContent = cntMissing.toLocaleString('pt-BR');
     $('legNoTag').textContent = sectorNoTag.length.toLocaleString('pt-BR');
+    $('legSesaOnly').textContent = (sesaFilter === 'sesa_only' ? sectorSesaOnly.length : sesaOnlyLocCount).toLocaleString('pt-BR');
 
-    const extraTagLabel = sectorNoTag.length > 0 ? ` + ${sectorNoTag.length.toLocaleString('pt-BR')} sem plaqueta` : '';
+    const extraParts = [];
+    if (includeInstrumentais) extraParts.push('c/ instrumentais');
+    if (sectorSesaOnly.length > 0) extraParts.push(`${sectorSesaOnly.length} Só SESA`);
+    if (sectorNoTag.length > 0) extraParts.push(`${sectorNoTag.length} sem plaqueta`);
+    const extraLabel = extraParts.length ? ` · ${extraParts.join(' · ')}` : '';
+    const officialLabel = sesaFilter === 'sesa_only'
+      ? `${sectorSesaOnly.length} itens Só na SESA`
+      : `${officialItems.length.toLocaleString('pt-BR')} bens${extraLabel}`;
+
     $('scandiskTitle').textContent = selectedSector
-      ? `Matriz ScanDisk — ${selectedSector} (${officialItems.length.toLocaleString('pt-BR')} bens${extraTagLabel})`
-      : `Matriz ScanDisk — Todos os setores (${officialItems.length.toLocaleString('pt-BR')} bens${extraTagLabel})`;
+      ? `Matriz ScanDisk — ${selectedSector} (${officialLabel})`
+      : `Matriz ScanDisk — Todos os setores (${officialLabel})`;
     $('btnClearSectorFilter').classList.toggle('hidden', !selectedSector);
 
     renderedItems = combinedItems.filter((a) => {
       if (statusFilter === 'all') return true;
       if (statusFilter === 'notag') return Boolean(a._isNoTag);
-      if (a._isNoTag) return false;
-      const st = getItemStatus(String(a.CODIGO));
+      if (statusFilter === 'sesa_only') return a._source === 'sesa_only';
+      if (a._isNoTag || a._source === 'sesa_only') return false;
+      const st = getItemStatus(String(a.CODIGO), a._source === 'inst');
       if (statusFilter === 'found') return st === 'found' || st === 'divergent';
       if (statusFilter === 'missing') return st === 'missing';
       return st === 'pending';
@@ -1293,6 +1547,9 @@ const DashboardRenderer = (() => {
 
     document.querySelectorAll('[data-status-filter]').forEach((b) => {
       b.classList.toggle('active', b.dataset.statusFilter === statusFilter);
+    });
+    document.querySelectorAll('[data-sesa-filter]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.sesaFilter === sesaFilter);
     });
 
     const width = Math.max(240, wrap.clientWidth - 16);
@@ -1356,8 +1613,10 @@ const DashboardRenderer = (() => {
 
       if (a._isNoTag) {
         ctx.fillStyle = '#2563eb';
+      } else if (a._source === 'sesa_only') {
+        ctx.fillStyle = sesaOnlyFoundSet.has(codStr) ? '#7c3aed' : '#dc2626';
       } else {
-        const st = getItemStatus(codStr);
+        const st = getItemStatus(codStr, a._source === 'inst');
         if (st === 'found' || st === 'divergent') ctx.fillStyle = '#16a34a';
         else if (st === 'missing') ctx.fillStyle = '#d97706';
         else ctx.fillStyle = '#dc2626';
@@ -1380,6 +1639,8 @@ const DashboardRenderer = (() => {
 
   function showAssetDetailByCodigo(codStr, scrollIntoView = false) {
     const item = catalogSorted.find((a) => String(a.CODIGO) === String(codStr)) ||
+      instSorted.find((a) => String(a.CODIGO) === String(codStr)) ||
+      SESA_ONLY.find((a) => String(a.CODIGO) === String(codStr)) ||
       noTagItems.find((a) => String(a.CODIGO) === String(codStr));
     const box = $('scandiskDetail');
     if (!item) {
@@ -1399,15 +1660,38 @@ const DashboardRenderer = (() => {
           </div>
           <button type="button" class="secondary btn-sm" id="btnCloseMatrixDetail">Fechar</button>
         </div>`;
-    } else {
-      const st = getItemStatus(String(item.CODIGO));
+    } else if (item._source === 'sesa_only') {
+      const isLoc = sesaOnlyFoundSet.has(String(item.CODIGO));
+      const stKey = isLoc ? 'sesa_only' : 'sesa_only_pend';
+      const valStr = formatBrl(item.VALOR_BRUTO);
       box.innerHTML = `
         <div class="asset-head">
           <div>
-            <span class="pill ${getStatusPillClass(st)}" style="margin-bottom:5px">${safe(getStatusText(st))}</span>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:5px">
+              <span class="pill ${getStatusPillClass(stKey)}">${safe(getStatusText(stKey))}</span>
+            </div>
             <strong>${safe(item.BEM)}</strong>
-            <small>PLAQUETA: ${safe(item.PLAQUETA)} · CÓDIGO: ${safe(item.CODIGO)}</small>
-            <small>SETOR: ${safe(item.SETOR)} · LOCALIDADE: ${safe(item.LOCALIDADE)}</small>
+            <small>Nº PATRIMÔNIO SESA: ${safe(item.PLAQUETA)} · CÓDIGO: ${safe(item.CODIGO)}</small>
+            <small>SETOR SESA: ${safe(item.SETOR)}${item.CATEGORIA_INVENTARIO ? ` · ${safe(item.CATEGORIA_INVENTARIO)}` : ''}${valStr ? ` · Valor Bruto SESA: ${safe(valStr)}` : ''}</small>
+          </div>
+          <button type="button" class="secondary btn-sm" id="btnCloseMatrixDetail">Fechar</button>
+        </div>`;
+    } else {
+      const st = getItemStatus(String(item.CODIGO), item._source === 'inst');
+      const sb = getSesaBadgeInfo(item);
+      const sesaPatFull = item.SESA_PAT || (/^\d{12}$/.test(item.PLAQUETA) ? `11${item.PLAQUETA}` : '');
+      const valStr = formatBrl(item.VALOR_BRUTO);
+      box.innerHTML = `
+        <div class="asset-head">
+          <div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:5px">
+              <span class="pill ${getStatusPillClass(st)}">${safe(getStatusText(st))}</span>
+              <span class="pill ${sb.cls}">${safe(sb.text)}</span>
+              ${item._source === 'inst' ? '<span class="pill info">Instrumental</span>' : ''}
+            </div>
+            <strong>${safe(item.BEM)}</strong>
+            <small>PLAQUETA: ${safe(item.PLAQUETA)} · CÓDIGO: ${safe(item.CODIGO)}${sesaPatFull ? ` · SESA: ${safe(sesaPatFull)}` : ''}</small>
+            <small>SETOR: ${safe(item.SETOR)} · LOCALIDADE: ${safe(item.LOCALIDADE)}${valStr ? ` · Valor Bruto SESA: ${safe(valStr)}` : ''}</small>
           </div>
           <button type="button" class="secondary btn-sm" id="btnCloseMatrixDetail">Fechar</button>
         </div>`;
@@ -1449,6 +1733,10 @@ const DashboardRenderer = (() => {
       const qLow = q.toLocaleLowerCase('pt-BR');
       target = catalogSorted.find((a) =>
         String(a.CODIGO) === q || a.PLAQUETA.toLocaleLowerCase('pt-BR').includes(qLow)
+      ) || (includeInstrumentais ? instSorted.find((a) =>
+        String(a.CODIGO) === q || a.PLAQUETA.toLocaleLowerCase('pt-BR').includes(qLow)
+      ) : null) || SESA_ONLY.find((a) =>
+        String(a.CODIGO).toUpperCase() === q.toUpperCase() || a.PLAQUETA.includes(q)
       ) || noTagItems.find((a) =>
         String(a.CODIGO).toUpperCase() === q.toUpperCase() ||
         a.CODIGO.toLocaleLowerCase('pt-BR').includes(qLow) ||
@@ -1458,11 +1746,47 @@ const DashboardRenderer = (() => {
     if (!target) return toast('Patrimônio não encontrado na base.');
 
     selectedCodigo = String(target.CODIGO);
+    if (target._source === 'inst' && !includeInstrumentais) {
+      toast('Este item é um Instrumental. Ative "Incluir Instrumentais (8.880)" na matriz.');
+      return;
+    }
     if (selectedSector && target.SETOR !== selectedSector) selectedSector = target.SETOR;
     statusFilter = 'all';
+    if (target._source === 'sesa_only') sesaFilter = 'sesa_only';
+    else sesaFilter = 'all';
     renderSectors();
     renderCanvas();
     showAssetDetailByCodigo(selectedCodigo, true);
+  }
+
+  async function toggleIncludeInstrumentais(enabled) {
+    includeInstrumentais = Boolean(enabled);
+    if (includeInstrumentais && !instLoaded) {
+      try {
+        await ensureInstrumentaisLoaded();
+      } catch {
+        includeInstrumentais = false;
+        const el = $('dashToggleInst');
+        if (el) el.checked = false;
+        toast('Falha ao carregar instrumentais. Verifique a conexão.');
+        return;
+      }
+    }
+    if (includeInstrumentais && !instSorted.length && INST_BASE.length) {
+      instSorted = sortAssetsBySectorAndPlaqueta(INST_BASE);
+    }
+    sectorStatsCache = null;
+    renderAll();
+  }
+
+  function setSesaFilter(val) {
+    sesaFilter = val || 'all';
+    if (sesaFilter === 'sesa_only') {
+      statusFilter = 'all';
+    } else if (statusFilter === 'sesa_only' && sesaFilter !== 'all') {
+      statusFilter = 'all';
+    }
+    renderCanvas();
   }
 
   function setSectorSort(val) {
@@ -1477,6 +1801,9 @@ const DashboardRenderer = (() => {
 
   function setStatusFilter(val) {
     statusFilter = val;
+    if (val === 'sesa_only' && sesaFilter !== 'all' && sesaFilter !== 'sesa_only') {
+      sesaFilter = 'all';
+    }
     renderCanvas();
   }
 
@@ -1524,12 +1851,15 @@ const DashboardRenderer = (() => {
 
   return {
     onCatalogReady,
+    onInstLoaded,
     applyData,
     renderCanvas,
     handleCanvasTap,
     handleSectorCardClick,
     handleDetailClick,
     findInMatrix,
+    toggleIncludeInstrumentais,
+    setSesaFilter,
     setSectorSort,
     setSectorSearch,
     setStatusFilter,
@@ -2210,6 +2540,7 @@ function loadSession() {
     if (s.worker) $('worker').value = s.worker;
     if (s.sector && sectors.includes(s.sector)) {
       $('sector').value = s.sector;
+      syncAutoInstModeForSector(s.sector);
       populateLocalities(s.locality || '');
     }
   } catch {}
@@ -2255,6 +2586,7 @@ function updateLocation() {
     el.textContent = 'Localização não definida';
     el.className = 'pill warn';
   }
+  updateSectorBaseCounter();
   saveSession();
 }
 
@@ -2551,12 +2883,34 @@ async function lookup() {
     }
   }
 
-  const { matches, keyUsed } = findAssetsByCode(raw);
+  let { matches, keyUsed } = findAssetsByCode(raw);
+
+  // Fallback automático exclusivo para os 542 instrumentais numéricos (sem colisão com INST- nem 11121)
+  if (!matches.length && isPureNumericNon11121(raw)) {
+    if (!instLoaded) {
+      const prevText = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = 'Buscando instrumentais...';
+      try {
+        await ensureInstrumentaisLoaded();
+      } catch {
+        // Segue sem fallback de rede offline se ainda não estiver no cache
+      } finally {
+        btn.disabled = false;
+        btn.textContent = prevText === 'Buscando instrumentais...' ? 'Localizar patrimônio' : prevText;
+      }
+    }
+    if (instLoaded) {
+      const fallback = lookupNumericInstOnly(raw);
+      if (fallback.matches.length) {
+        matches = fallback.matches;
+        keyUsed = fallback.keyUsed;
+      }
+    }
+  }
+
   if (!matches.length) {
-    const instTip = (!instModeEnabled && !instLoaded && /^\d{4,14}$/.test(raw.replace(/\D/g, '')))
-      ? ' Se for um instrumental com plaqueta numérica, ative o “Modo Instrumentais (8.880)” abaixo.'
-      : '';
-    $('result').innerHTML = `<div class="asset"><strong>Patrimônio não encontrado</strong><p class="hint">Código utilizado na busca: ${safe(keyUsed)}.${instTip} Confira a leitura ou tente a digitação manual.</p></div>`;
+    $('result').innerHTML = `<div class="asset"><strong>Patrimônio não encontrado</strong><p class="hint">Código utilizado na busca: ${safe(keyUsed)}. Confira a leitura ou tente a digitação manual.</p></div>`;
     return;
   }
   if (matches.length > 1) {
@@ -2589,7 +2943,7 @@ async function refresh() {
   $('countFound').textContent = current.filter((x) => x.status !== 'Não localizado').length.toLocaleString('pt-BR');
   $('countNo').textContent = current.filter((x) => x.status === 'Não localizado').length.toLocaleString('pt-BR');
   $('countPending').textContent = pendingCount.toLocaleString('pt-BR');
-  $('countAll').textContent = BASE.length.toLocaleString('pt-BR');
+  updateSectorBaseCounter();
 
   const { apiUrl } = getConnectionConfig();
   const syncBadge = $('syncBadge');
@@ -3889,6 +4243,10 @@ $('scandiskFind').addEventListener('keydown', (e) => { if (e.key === 'Enter') Da
 document.querySelectorAll('[data-status-filter]').forEach((btn) => {
   btn.onclick = () => DashboardRenderer.setStatusFilter(btn.dataset.statusFilter);
 });
+document.querySelectorAll('[data-sesa-filter]').forEach((btn) => {
+  btn.onclick = () => DashboardRenderer.setSesaFilter(btn.dataset.sesaFilter);
+});
+$('dashToggleInst').onchange = (e) => DashboardRenderer.toggleIncludeInstrumentais(e.target.checked);
 document.addEventListener('fullscreenchange', () => DashboardRenderer.onFullscreenChange());
 
 let resizeDashTimer = null;
@@ -3901,7 +4259,10 @@ window.addEventListener('resize', () => {
 $('syncNow').onclick = () => SyncManager.syncPending(true);
 
 $('worker').addEventListener('input', saveSession);
-$('sector').onchange = () => populateLocalities();
+$('sector').onchange = () => {
+  syncAutoInstModeForSector($('sector').value);
+  populateLocalities();
+};
 $('locality').onchange = updateLocation;
 
 $('lookup').onclick = lookup;
@@ -3911,14 +4272,17 @@ $('toggleInstrumentais').onchange = async (e) => {
   if (instModeEnabled) {
     try {
       await ensureInstrumentaisLoaded();
+      updateSectorBaseCounter();
       toast(`Modo Instrumentais ativo (${INST_BASE.length.toLocaleString('pt-BR')} itens).`);
     } catch {
       instModeEnabled = false;
       e.target.checked = false;
+      updateSectorBaseCounter();
       toast('Falha ao carregar instrumentais. Tente novamente com internet.');
     }
   } else {
     $('instModeStatus').textContent = instLoaded ? `${INST_BASE.length.toLocaleString('pt-BR')} em cache` : 'sob demanda';
+    updateSectorBaseCounter();
   }
 };
 $('btnOpenNoTagForm').onclick = openNoTagForm;
