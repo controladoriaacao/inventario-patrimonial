@@ -2292,8 +2292,16 @@ const DashboardExporter = (() => {
   function syncPresetButtons(filters) {
     const isPendingPreset = filters.status === 'pending' && filters.sesa === 'all';
     const isExtPreset = filters.status === 'pending' && filters.sesa === 'C';
-    $('btnExpPresetPending')?.classList.toggle('active', isPendingPreset);
-    $('btnExpPresetExtravio')?.classList.toggle('active', isExtPreset);
+    const btnPending = $('btnExpPresetPending');
+    const btnExt = $('btnExpPresetExtravio');
+    if (btnPending) {
+      btnPending.classList.toggle('active', isPendingPreset);
+      btnPending.setAttribute('aria-pressed', isPendingPreset ? 'true' : 'false');
+    }
+    if (btnExt) {
+      btnExt.classList.toggle('active', isExtPreset);
+      btnExt.setAttribute('aria-pressed', isExtPreset ? 'true' : 'false');
+    }
   }
 
   function updatePreview() {
@@ -2450,13 +2458,23 @@ const DashboardExporter = (() => {
 
   function applyPreset(preset) {
     noticeMsg = '';
-    const prevSector = $('expSector')?.value || '';
-    $('expStatus').value = 'pending';
-    if (preset === 'extravio') {
-      $('expSesa').value = 'C';
+    const cur = readFilters();
+    const prevSector = cur.sector;
+
+    if (preset === 'pending') {
+      const alreadyActive = cur.status === 'pending' && cur.sesa === 'all';
+      $('expStatus').value = alreadyActive ? 'all' : 'pending';
+      $('expSesa').value = 'all';
+    } else if (preset === 'extravio') {
+      const alreadyActive = cur.status === 'pending' && cur.sesa === 'C';
+      $('expStatus').value = alreadyActive ? 'all' : 'pending';
+      $('expSesa').value = alreadyActive ? 'all' : 'C';
     }
+
+    const nextFilters = readFilters();
+    syncDisabledFields(nextFilters);
     const snap = DashboardRenderer.getExportSnapshot();
-    populateSectorSelect(snap, readFilters(), prevSector);
+    populateSectorSelect(snap, nextFilters, prevSector);
     updatePreview();
   }
 
