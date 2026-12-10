@@ -139,6 +139,24 @@ footer{font-size:11px;color:#63756f;text-align:center;padding:8px 12px 24px}
 .sesa-filter-btn{padding:4px 9px;min-height:28px;font-size:11px;border-radius:99px;border:1px solid #cddad6;background:#fff;color:#36534c;font-weight:650}
 .sesa-filter-btn.active{background:#174d40;color:#fff;border-color:#174d40}
 
+/* Modal de Exportação do Painel (Ciclo D) */
+.dash-modal-backdrop{position:fixed;inset:0;z-index:30;background:rgba(12,32,27,.58);display:flex;align-items:center;justify-content:center;padding:12px}
+.dash-modal{background:#fff;border:1px solid #dce5e2;border-radius:14px;width:100%;max-width:520px;max-height:90vh;overflow-y:auto;padding:16px;box-shadow:0 16px 40px rgba(8,22,19,.28)}
+.dash-modal-head{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px}
+.dash-modal-close{min-height:34px;min-width:34px;padding:4px 10px;border-radius:8px;background:#e8f1ee;color:#174d40;font-size:16px;line-height:1}
+.exp-presets{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0 4px}
+.exp-preset-btn{padding:5px 10px;min-height:32px;font-size:12px;border-radius:99px;border:1px solid #cddad6;background:#f7fbf9;color:#174d40;font-weight:650}
+.exp-preset-btn.active{background:#146b55;color:#fff;border-color:#146b55}
+.exp-grid{display:grid;grid-template-columns:1fr;gap:4px}
+@media(min-width:480px){.exp-grid.two-col{grid-template-columns:1fr 1fr;gap:10px}}
+.exp-summary{margin-top:12px;padding:10px 12px;border-radius:10px;background:#eef6f4;border:1px solid #cde2dc;font-size:12px;color:#1c4b40;line-height:1.45}
+.exp-summary strong{display:block;font-size:14px;color:#123b35;margin-bottom:2px}
+.exp-summary small{display:block;margin-top:4px;color:#60736e;font-size:11px}
+.exp-summary.is-empty{background:#fff6e5;border-color:#f2d49b;color:#7a4a00}
+.exp-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+.exp-actions>*{flex:1;min-width:120px}
+.exp-field-disabled{opacity:.55;pointer-events:none}
+
 /* Modo TV */
 body.tv-mode main{max-width:100%;padding:12px 18px}
 body.tv-mode .tv-hide,body.tv-mode footer{display:none!important}
@@ -395,6 +413,7 @@ body.tv-mode .sector-list{max-height:58vh}
       </div>
       <div class="session-bar-actions">
         <button type="button" class="secondary btn-sm" id="btnTvMode">📺 Modo TV</button>
+        <button type="button" class="secondary btn-sm tv-hide" id="btnOpenDashExport">⬇ Exportar planilha</button>
         <button type="button" class="primary btn-sm tv-hide" id="btnRefreshDash">Atualizar</button>
         <button type="button" class="secondary btn-sm tv-hide hidden" id="btnDashToCollect">Coletar</button>
         <button type="button" class="secondary btn-sm tv-hide" id="btnDashToPortal">Portal</button>
@@ -525,6 +544,78 @@ body.tv-mode .sector-list{max-height:58vh}
       </div>
     </div>
   </section>
+
+  <!-- Modal de Exportação do Painel (Ciclo D) -->
+  <div id="dashExportModal" class="dash-modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="dashExportTitle">
+    <div class="dash-modal">
+      <div class="dash-modal-head">
+        <h2 id="dashExportTitle" style="margin:0">Exportar planilha do painel</h2>
+        <button type="button" class="dash-modal-close" id="btnExpClose" aria-label="Fechar">×</button>
+      </div>
+      <p class="hint" style="margin:0 0 6px">Gera arquivo CSV UTF-8 compatível com Excel brasileiro (preserva acentos, zeros à esquerda e 14 dígitos SESA).</p>
+
+      <div class="exp-presets">
+        <button type="button" class="exp-preset-btn" id="btnExpPresetPending">🎯 Só Pendentes</button>
+        <button type="button" class="exp-preset-btn" id="btnExpPresetExtravio">🚨 Extravio 897130201 Pendente</button>
+      </div>
+
+      <div class="exp-grid">
+        <div>
+          <label for="expSector">Setor</label>
+          <select id="expSector"><option value="">Todos os setores</option></select>
+        </div>
+      </div>
+
+      <div class="exp-grid two-col">
+        <div>
+          <label for="expStatus">Status do inventário</label>
+          <select id="expStatus">
+            <option value="all">Todos</option>
+            <option value="pending">Pendente</option>
+            <option value="found">Conferido OK</option>
+            <option value="divergent">Divergente</option>
+            <option value="missing">Não localizado</option>
+            <option value="notag">Sem Plaqueta (Sobra Física)</option>
+          </select>
+        </div>
+        <div id="expSesaWrap">
+          <label for="expSesa">Filtro SESA</label>
+          <select id="expSesa">
+            <option value="all">Todos</option>
+            <option value="C">Extravio SESA (897130201)</option>
+            <option value="P">Patrimonial SESA</option>
+            <option value="N">Só no MV</option>
+            <option value="sesa_only">Só na SESA (309)</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="exp-grid">
+        <div>
+          <label for="expSort">Ordenação da planilha</label>
+          <select id="expSort">
+            <option value="locality">Varredura por localidade (Setor → Localidade → Plaqueta)</option>
+            <option value="value_desc">Prioridade financeira (Maior Valor Bruto SESA primeiro)</option>
+          </select>
+        </div>
+      </div>
+
+      <label class="inst-toggle" id="expInstWrap" for="expIncludeInst">
+        <span>Incluir Instrumentais (8.880)</span>
+        <input id="expIncludeInst" type="checkbox">
+      </label>
+
+      <div id="expSummary" class="exp-summary">
+        <strong>Calculando prévia...</strong>
+      </div>
+
+      <div class="exp-actions">
+        <button type="button" class="primary" id="btnExpDownloadCsv">Baixar CSV (Excel)</button>
+        <button type="button" class="secondary" id="btnExpCopySummary">Copiar resumo</button>
+        <button type="button" class="secondary" id="btnExpCancel">Fechar</button>
+      </div>
+    </div>
+  </div>
 </main>
 <footer>Aplicativo PWA offline · Inventários multi-dia com ScanDisk, GPS e sincronização para Google Planilhas.</footer>
 <div id="toast" role="status" aria-live="polite"></div>

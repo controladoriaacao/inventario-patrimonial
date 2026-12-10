@@ -1143,6 +1143,9 @@ const DashboardRenderer = (() => {
     instSorted = sortAssetsBySectorAndPlaqueta(INST_BASE);
     sectorStatsCache = null;
     if (lastApiData && includeInstrumentais) renderAll();
+    else if (typeof DashboardExporter !== 'undefined' && DashboardExporter.isOpen()) {
+      DashboardExporter.refreshPreviewOnly();
+    }
   }
 
   function getItemStatus(codStr, isInst = false) {
@@ -1179,10 +1182,18 @@ const DashboardRenderer = (() => {
     return 'err';
   }
 
+  function resolveSesaPatNumber(a) {
+    if (!a || a._isNoTag) return '';
+    if (a._source === 'sesa_only') return String(a.SESA_PAT || a.PLAQUETA || '').trim();
+    if (a.SESA_STATUS === 'N') return '';
+    if (a.SESA_PAT) return String(a.SESA_PAT).trim();
+    const plq = String(a.PLAQUETA || '').trim();
+    if (/^\d{12}$/.test(plq)) return `11${plq}`;
+    return '';
+  }
+
   function getSesaDedupKey(a) {
-    if (a.SESA_PAT) return a.SESA_PAT;
-    if (/^\d{12}$/.test(a.PLAQUETA)) return `11${a.PLAQUETA}`;
-    return a.PLAQUETA || a.CODIGO;
+    return resolveSesaPatNumber(a) || a.PLAQUETA || a.CODIGO;
   }
 
   function getActiveOfficialList() {
@@ -1372,6 +1383,9 @@ const DashboardRenderer = (() => {
     renderCanvas();
     if (selectedCodigo) showAssetDetailByCodigo(selectedCodigo, false);
     if (catalogSorted.length > 0) hasRendered = true;
+    if (typeof DashboardExporter !== 'undefined' && DashboardExporter.isOpen()) {
+      DashboardExporter.refreshPreviewOnly();
+    }
   }
 
   function getSectorStatsList() {
@@ -1831,6 +1845,7 @@ const DashboardRenderer = (() => {
     isTvMode = !isTvMode;
     syncTvButton();
     if (isTvMode) {
+      if (typeof DashboardExporter !== 'undefined') DashboardExporter.closeModal();
       if (document.documentElement.requestFullscreen) {
         try { await document.documentElement.requestFullscreen(); } catch {}
       }
@@ -1847,6 +1862,26 @@ const DashboardRenderer = (() => {
       syncTvButton();
     }
     requestAnimationFrame(() => renderCanvas());
+  }
+
+  function getExportSnapshot() {
+    return {
+      ready: catalogSorted.length > 0 && Boolean(lastApiData),
+      inventory: lastApiData?.inventory || {},
+      serverTime: lastApiData?.serverTime || '',
+      catalogSorted,
+      instSorted,
+      sesaOnly: SESA_ONLY,
+      noTagItems,
+      selectedSector,
+      sesaFilter,
+      statusFilter,
+      includeInstrumentais,
+      getItemStatus,
+      isSesaOnlyFound: (codStr) => sesaOnlyFoundSet.has(String(codStr)),
+      resolveSesaPatNumber,
+      getSesaDedupKey
+    };
   }
 
   return {
@@ -1866,7 +1901,654 @@ const DashboardRenderer = (() => {
     clearSectorFilter,
     toggleTvMode,
     exitTvMode,
-    onFullscreenChange
+    onFullscreenChange,
+    getExportSnapshot
+  };
+})();
+
+// ============================================================================
+// Exportador Filtrado do Painel Gerencial (Ciclo D — Excel BR + Extensível E)
+// ============================================================================
+const DashboardExporter = (() => {
+  let modalOpen = false;
+  let isLoadingInst = false;
+  let isDownloading = false;
+  let noticeMsg = '';
+  let initialized = false;
+  const extraColumns = [];
+
+  function csvEscape(s) {
+    const str = String(s ?? '');
+    if (/[;"\r\n]/.test(str)) return `"${str.replace(/"/g, '""')}"`;
+    return str;
+  }
+
+  function csvSafeTextCell(v) {
+    let s = String(v ?? '');
+    if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+    return csvEscape(s);
+  }
+
+  function csvExcelTextCell(v) {
+    const s = String(v ?? '').trim();
+    if (!s) return '';
+    if (/^\d+$/.test(s)) return csvEscape(`="${s}"`);
+    return csvSafeTextCell(s);
+  }
+
+  function csvCurrencyBrCell(v) {
+    const num = Number(v || 0);
+    if (!Number.isFinite(num) || num <= 0) return '';
+    return num.toFixed(2).replace('.', ',');
+  }
+
+  function formatCell(value, type = 'text') {
+    if (type === 'excel_text') return csvExcelTextCell(value);
+    if (type === 'currency_br') return csvCurrencyBrCell(value);
+    return csvSafeTextCell(value);
+  }
+
+  const BASE_COLUMNS = [
+    { id: 'plaqueta', header: 'PLAQUETA', type: 'excel_text', getValue: (r) => r.plaqueta },
+    { id: 'bem', header: 'BEM', type: 'text', getValue: (r) => r.bem },
+    { id: 'setor', header: 'SETOR', type: 'text', getValue: (r) => r.setor },
+    { id: 'localidade', header: 'LOCALIDADE', type: 'text', getValue: (r) => r.localidade },
+    { id: 'codigo_mv', header: 'CODIGO_MV', type: 'text', getValue: (r) => r.codigoMv },
+    { id: 'status_inventario', header: 'STATUS_INVENTARIO', type: 'text', getValue: (r) => r.statusLabel },
+    { id: 'categoria', header: 'CATEGORIA', type: 'text', getValue: (r) => r.categoria },
+    { id: 'status_sesa', header: 'STATUS_SESA', type: 'text', getValue: (r) => r.sesaStatusLabel },
+    { id: 'n_patrimonio_sesa', header: 'N_PATRIMONIO_SESA', type: 'excel_text', getValue: (r) => r.nPatrimonioSesa },
+    { id: 'valor_bruto_sesa', header: 'VALOR_BRUTO_SESA', type: 'currency_br', getValue: (r) => r.valorBrutoSesa }
+  ];
+
+  function registerColumns(cols) {
+    if (!Array.isArray(cols)) return;
+    for (const col of cols) {
+      if (!col || !col.id || !col.header || typeof col.getValue !== 'function') continue;
+      const idx = extraColumns.findIndex((c) => c.id === col.id);
+      const normalized = {
+        id: String(col.id),
+        header: String(col.header),
+        type: col.type || 'text',
+        getValue: col.getValue
+      };
+      if (idx >= 0) extraColumns[idx] = normalized;
+      else extraColumns.push(normalized);
+    }
+  }
+
+  function clearExtraColumns() {
+    extraColumns.length = 0;
+  }
+
+  function getColumns() {
+    return BASE_COLUMNS.concat(extraColumns);
+  }
+
+  const OFFICIAL_STATUS_LABELS = {
+    found: 'Conferido OK',
+    divergent: 'Divergente',
+    missing: 'Não localizado',
+    pending: 'Pendente'
+  };
+
+  function getOfficialSesaLabel(code) {
+    if (code === 'C') return 'Extravio 897130201';
+    if (code === 'P') return 'Patrimonial';
+    return 'Só no MV';
+  }
+
+  function collectRows(filters, snap) {
+    if (!snap || !snap.ready) return [];
+    const sector = String(filters?.sector || '').trim();
+    const status = String(filters?.status || 'all').trim();
+    const sesa = String(filters?.sesa || 'all').trim();
+    const includeInst = Boolean(filters?.includeInst);
+    const rows = [];
+
+    if (status === 'notag') {
+      for (const nt of snap.noTagItems || []) {
+        const sec = nt.SETOR || 'SEM SETOR';
+        if (sector && sec !== sector) continue;
+        rows.push({
+          plaqueta: nt.PLAQUETA || nt.CODIGO || '',
+          bem: nt.BEM || '',
+          setor: sec,
+          localidade: nt.LOCALIDADE || '',
+          codigoMv: nt.CODIGO || '',
+          statusKey: 'notag',
+          statusLabel: 'Sem Plaqueta (Sobra Física)',
+          categoria: 'Sem Plaqueta',
+          sesaStatusCode: '',
+          sesaStatusLabel: '',
+          nPatrimonioSesa: '',
+          valorBrutoSesa: 0,
+          dedupKey: nt.CODIGO || '',
+          raw: nt
+        });
+      }
+      return rows;
+    }
+
+    if (sesa !== 'sesa_only') {
+      const pool = (includeInst && snap.instSorted?.length)
+        ? snap.catalogSorted.concat(snap.instSorted)
+        : snap.catalogSorted;
+
+      for (const a of pool) {
+        const sec = a.SETOR || 'SEM SETOR';
+        if (sector && sec !== sector) continue;
+        if (sesa !== 'all' && a.SESA_STATUS !== sesa) continue;
+
+        const isInst = a._source === 'inst';
+        const st = snap.getItemStatus(String(a.CODIGO), isInst);
+        if (status !== 'all' && st !== status) continue;
+
+        rows.push({
+          plaqueta: a.PLAQUETA || '',
+          bem: a.BEM || '',
+          setor: sec,
+          localidade: a.LOCALIDADE || '',
+          codigoMv: String(a.CODIGO || ''),
+          statusKey: st,
+          statusLabel: OFFICIAL_STATUS_LABELS[st] || 'Pendente',
+          categoria: isInst ? 'Instrumental' : 'Regular',
+          sesaStatusCode: a.SESA_STATUS || 'N',
+          sesaStatusLabel: getOfficialSesaLabel(a.SESA_STATUS),
+          nPatrimonioSesa: snap.resolveSesaPatNumber(a),
+          valorBrutoSesa: Number(a.VALOR_BRUTO || 0) || 0,
+          dedupKey: snap.getSesaDedupKey(a),
+          raw: a
+        });
+      }
+    }
+
+    if (sesa === 'sesa_only' || sesa === 'all') {
+      for (const a of snap.sesaOnly || []) {
+        const sec = a.SETOR || 'BASE SESA';
+        if (sector && sec !== sector) continue;
+        const isFound = snap.isSesaOnlyFound(a.CODIGO);
+
+        if (sesa === 'all') {
+          if (!isFound) continue;
+          if (status !== 'all' && status !== 'found') continue;
+        } else {
+          if (status === 'found' && !isFound) continue;
+          if (status === 'pending' && isFound) continue;
+          if (status === 'divergent' || status === 'missing') continue;
+        }
+
+        const isPat = a.SESA_STATUS === 'P';
+        rows.push({
+          plaqueta: a.PLAQUETA || '',
+          bem: a.BEM || '',
+          setor: sec,
+          localidade: a.LOCALIDADE || 'BASE_SESA',
+          codigoMv: String(a.CODIGO || ''),
+          statusKey: isFound ? 'sesa_only' : 'sesa_only_pend',
+          statusLabel: isFound ? 'Localizado (Só na SESA)' : 'Pendente (Só na SESA)',
+          categoria: 'Só na SESA',
+          sesaStatusCode: isPat ? 'P' : 'C',
+          sesaStatusLabel: isPat ? 'Só na SESA - Patrimonial' : 'Só na SESA - Extravio 897130201',
+          nPatrimonioSesa: snap.resolveSesaPatNumber(a),
+          valorBrutoSesa: Number(a.VALOR_BRUTO || 0) || 0,
+          dedupKey: snap.getSesaDedupKey(a),
+          raw: a
+        });
+      }
+    }
+
+    return rows;
+  }
+
+  function sortRows(rows, sortMode = 'locality') {
+    const copy = [...rows];
+    copy.sort((a, b) => {
+      if (sortMode === 'value_desc') {
+        const vCmp = (b.valorBrutoSesa || 0) - (a.valorBrutoSesa || 0);
+        if (vCmp !== 0) return vCmp;
+      }
+      const sCmp = a.setor.localeCompare(b.setor, 'pt-BR');
+      if (sCmp !== 0) return sCmp;
+      const lCmp = a.localidade.localeCompare(b.localidade, 'pt-BR');
+      if (lCmp !== 0) return lCmp;
+      if (sortMode !== 'value_desc') {
+        const bCmp = a.bem.localeCompare(b.bem, 'pt-BR');
+        if (bCmp !== 0) return bCmp;
+      }
+      return a.plaqueta.localeCompare(b.plaqueta, 'pt-BR');
+    });
+    return copy;
+  }
+
+  function summarizeRows(rows) {
+    const seenTotal = new Map();
+    const seenExt = new Map();
+    let extravioRows = 0;
+
+    for (const r of rows) {
+      if (r.sesaStatusCode === 'C' || r.sesaStatusCode === 'P') {
+        if (!seenTotal.has(r.dedupKey)) seenTotal.set(r.dedupKey, Number(r.valorBrutoSesa || 0) || 0);
+      }
+      if (r.sesaStatusCode === 'C') {
+        extravioRows++;
+        if (!seenExt.has(r.dedupKey)) seenExt.set(r.dedupKey, Number(r.valorBrutoSesa || 0) || 0);
+      }
+    }
+
+    let totalValorBruto = 0;
+    seenTotal.forEach((v) => { totalValorBruto += v; });
+    let extravioValorBruto = 0;
+    seenExt.forEach((v) => { extravioValorBruto += v; });
+
+    return {
+      count: rows.length,
+      totalUniqueSesa: seenTotal.size,
+      totalValorBruto,
+      extravioRows,
+      extravioUnique: seenExt.size,
+      extravioValorBruto
+    };
+  }
+
+  function buildCsv(rows, ctx = {}) {
+    const cols = getColumns();
+    const headerLine = cols.map((c) => csvSafeTextCell(c.header)).join(';');
+    const lines = [headerLine];
+    for (const row of rows) {
+      lines.push(cols.map((c) => formatCell(c.getValue(row, ctx), c.type)).join(';'));
+    }
+    return `\uFEFF${lines.join('\r\n')}`;
+  }
+
+  function slugify(str, maxLen = 32) {
+    const clean = String(str ?? '')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toUpperCase()
+      .replace(/[^A-Z0-9]+/g, '_')
+      .replace(/^_+|_+$/g, '');
+    return clean.slice(0, maxLen) || 'GERAL';
+  }
+
+  function buildFilename(filters, snap, now = new Date()) {
+    const invId = slugify(snap?.inventory?.inventarioId || snap?.inventory?.sessionCode || 'INVENTARIO', 24).replace(/_/g, '-');
+    const secSlug = filters?.sector ? slugify(filters.sector, 32) : 'TODOS_SETORES';
+    const statusMap = {
+      all: 'TODOS',
+      pending: 'PENDENTES',
+      found: 'CONFERIDOS',
+      divergent: 'DIVERGENTES',
+      missing: 'NAO_LOCALIZADOS',
+      notag: 'SEM_PLAQUETA'
+    };
+    const stSlug = statusMap[filters?.status] || 'TODOS';
+    const parts = [invId, secSlug, stSlug];
+    if (filters?.status !== 'notag') {
+      const sesaMap = {
+        C: 'EXTRAVIO_897130201',
+        P: 'PATRIMONIAL_SESA',
+        N: 'SO_MV',
+        sesa_only: 'SO_SESA'
+      };
+      if (sesaMap[filters?.sesa]) parts.push(sesaMap[filters.sesa]);
+      if (filters?.includeInst && filters?.sesa !== 'sesa_only') parts.push('INST');
+    }
+    const pad = (n) => String(n).padStart(2, '0');
+    const ts = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}`;
+    parts.push(ts);
+    return `${parts.join('_')}.csv`;
+  }
+
+  function formatMoneyBr(val) {
+    return Number(val || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+  }
+
+  function buildSummaryText(filters, summary, snap) {
+    const invId = snap?.inventory?.inventarioId || snap?.inventory?.sessionCode || 'Inventário';
+    const secLabel = filters?.sector || 'Todos os setores';
+    const stLabels = {
+      all: 'todos os status',
+      pending: 'pendentes',
+      found: 'conferidos OK',
+      divergent: 'divergentes',
+      missing: 'não localizados',
+      notag: 'sem plaqueta (sobra física)'
+    };
+    const stText = stLabels[filters?.status] || 'itens';
+    const basePart = `${invId} · ${secLabel} · ${summary.count.toLocaleString('pt-BR')} ${stText}`;
+    if (filters?.status === 'notag') return basePart;
+    if (summary.extravioRows > 0) {
+      return `${basePart} (${summary.extravioUnique.toLocaleString('pt-BR')} Extravio 897130201 · ${formatMoneyBr(summary.extravioValorBruto)})`;
+    }
+    if (summary.totalValorBruto > 0) {
+      return `${basePart} (Valor SESA: ${formatMoneyBr(summary.totalValorBruto)})`;
+    }
+    return basePart;
+  }
+
+  function getAvailableSectors(snap, filters) {
+    const set = new Set();
+    if (filters.status === 'notag') {
+      for (const nt of snap.noTagItems || []) set.add(nt.SETOR || 'SEM SETOR');
+    } else if (filters.sesa === 'sesa_only') {
+      for (const a of snap.sesaOnly || []) set.add(a.SETOR || 'BASE SESA');
+    } else {
+      for (const a of snap.catalogSorted || []) set.add(a.SETOR || 'SEM SETOR');
+      if (filters.includeInst) {
+        for (const a of snap.instSorted || []) set.add(a.SETOR || 'SEM SETOR');
+      }
+    }
+    return [...set].sort((a, b) => a.localeCompare(b, 'pt-BR'));
+  }
+
+  function readFilters() {
+    return {
+      sector: $('expSector')?.value || '',
+      status: $('expStatus')?.value || 'all',
+      sesa: $('expSesa')?.value || 'all',
+      sort: $('expSort')?.value || 'locality',
+      includeInst: Boolean($('expIncludeInst')?.checked)
+    };
+  }
+
+  function populateSectorSelect(snap, filters, preferredSector) {
+    const sel = $('expSector');
+    if (!sel) return;
+    const list = getAvailableSectors(snap, filters);
+    sel.innerHTML = '<option value="">Todos os setores</option>';
+    for (const s of list) {
+      const opt = document.createElement('option');
+      opt.value = s;
+      opt.textContent = s;
+      sel.append(opt);
+    }
+    if (preferredSector && list.includes(preferredSector)) {
+      sel.value = preferredSector;
+    } else {
+      sel.value = '';
+      if (preferredSector) {
+        noticeMsg = `Setor ajustado para "Todos os setores" porque "${preferredSector}" não possui itens neste escopo.`;
+      }
+    }
+  }
+
+  function syncDisabledFields(filters) {
+    const isNoTag = filters.status === 'notag';
+    const isSesaOnly = !isNoTag && filters.sesa === 'sesa_only';
+
+    const sesaEl = $('expSesa');
+    const sesaWrap = $('expSesaWrap');
+    if (sesaEl) sesaEl.disabled = isNoTag;
+    if (sesaWrap) sesaWrap.classList.toggle('exp-field-disabled', isNoTag);
+
+    const instEl = $('expIncludeInst');
+    const instWrap = $('expInstWrap');
+    const disableInst = isNoTag || isSesaOnly;
+    if (instEl) instEl.disabled = disableInst;
+    if (instWrap) instWrap.classList.toggle('exp-field-disabled', disableInst);
+  }
+
+  function syncPresetButtons(filters) {
+    const isPendingPreset = filters.status === 'pending' && filters.sesa === 'all';
+    const isExtPreset = filters.status === 'pending' && filters.sesa === 'C';
+    $('btnExpPresetPending')?.classList.toggle('active', isPendingPreset);
+    $('btnExpPresetExtravio')?.classList.toggle('active', isExtPreset);
+  }
+
+  function updatePreview() {
+    if (!modalOpen) return;
+    const snap = DashboardRenderer.getExportSnapshot();
+    const filters = readFilters();
+    syncDisabledFields(filters);
+    syncPresetButtons(filters);
+
+    const box = $('expSummary');
+    const dlBtn = $('btnExpDownloadCsv');
+    const copyBtn = $('btnExpCopySummary');
+
+    if (isLoadingInst) {
+      box.className = 'exp-summary';
+      box.innerHTML = '<strong>Carregando 8.880 instrumentais...</strong><span>Aguarde alguns instantes para calcular a prévia completa.</span>';
+      if (dlBtn) dlBtn.disabled = true;
+      if (copyBtn) copyBtn.disabled = true;
+      return;
+    }
+
+    const rows = collectRows(filters, snap);
+    const summary = summarizeRows(rows);
+    const notes = [];
+    if (noticeMsg) notes.push(noticeMsg);
+
+    if (filters.status === 'notag') {
+      notes.push('Filtro SESA e Instrumentais não se aplicam a Sobras Físicas (Sem Plaqueta).');
+    } else if (filters.sesa === 'sesa_only' && (filters.status === 'divergent' || filters.status === 'missing')) {
+      notes.push('Itens "Só na SESA" possuem apenas status Pendente ou Localizado.');
+    }
+
+    if (summary.count === 0) {
+      box.className = 'exp-summary is-empty';
+      box.innerHTML = `<strong>0 itens encontrados neste filtro</strong><span>Ajuste o setor, status ou filtro SESA para liberar a exportação.</span>${notes.length ? `<small>${safe(notes.join(' · '))}</small>` : ''}`;
+      if (dlBtn && !isDownloading) dlBtn.disabled = true;
+      if (copyBtn) copyBtn.disabled = true;
+      return;
+    }
+
+    let detailLine = '';
+    if (filters.status === 'notag') {
+      detailLine = `Sobras físicas registradas sem plaqueta no inventário`;
+    } else {
+      const parts = [];
+      if (summary.extravioRows > 0) {
+        parts.push(`Extravio 897130201: ${summary.extravioUnique.toLocaleString('pt-BR')} único(s) · ${formatMoneyBr(summary.extravioValorBruto)}`);
+      }
+      if (summary.totalValorBruto > 0 && summary.totalValorBruto !== summary.extravioValorBruto) {
+        parts.push(`Total SESA (dedup.): ${formatMoneyBr(summary.totalValorBruto)}`);
+      }
+      if (!parts.length) {
+        parts.push(filters.sesa === 'N' ? 'Itens exclusivos do MV (sem vínculo SESA)' : 'Sem valor SESA cadastrado');
+      }
+      detailLine = parts.join(' · ');
+    }
+
+    box.className = 'exp-summary';
+    box.innerHTML = `<strong>${summary.count.toLocaleString('pt-BR')} ${summary.count === 1 ? 'item selecionado' : 'itens selecionados'}</strong><span>${safe(detailLine)}</span>${notes.length ? `<small>${safe(notes.join(' · '))}</small>` : ''}`;
+    if (dlBtn && !isDownloading) dlBtn.disabled = false;
+    if (copyBtn) copyBtn.disabled = false;
+  }
+
+  function refreshPreviewOnly() {
+    if (!modalOpen || isLoadingInst) return;
+    updatePreview();
+  }
+
+  function downloadCsvSafe(content, filename) {
+    const blob = new Blob([content], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  }
+
+  function openModal() {
+    const snap = DashboardRenderer.getExportSnapshot();
+    if (!snap.ready) {
+      toast('Aguarde o carregamento do painel antes de exportar.');
+      return;
+    }
+
+    noticeMsg = '';
+    const initialStatus = (snap.statusFilter === 'pending' || snap.statusFilter === 'missing' || snap.statusFilter === 'notag')
+      ? snap.statusFilter
+      : 'all';
+    const initialSesa = snap.sesaFilter || 'all';
+    const initialInst = Boolean(snap.includeInstrumentais);
+
+    $('expStatus').value = initialStatus;
+    $('expSesa').value = initialSesa;
+    $('expSort').value = 'locality';
+    $('expIncludeInst').checked = initialInst;
+
+    const initialFilters = {
+      sector: snap.selectedSector || '',
+      status: initialStatus,
+      sesa: initialSesa,
+      sort: 'locality',
+      includeInst: initialInst
+    };
+    populateSectorSelect(snap, initialFilters, snap.selectedSector || '');
+    modalOpen = true;
+    $('dashExportModal').classList.remove('hidden');
+    updatePreview();
+  }
+
+  function closeModal() {
+    if (!modalOpen) return;
+    modalOpen = false;
+    noticeMsg = '';
+    $('dashExportModal')?.classList.add('hidden');
+  }
+
+  async function onIncludeInstChange(checked) {
+    noticeMsg = '';
+    const snapBefore = DashboardRenderer.getExportSnapshot();
+    const prevSector = $('expSector')?.value || '';
+
+    if (checked && !instLoaded) {
+      isLoadingInst = true;
+      updatePreview();
+      try {
+        await ensureInstrumentaisLoaded();
+      } catch {
+        $('expIncludeInst').checked = false;
+        isLoadingInst = false;
+        toast('Falha ao carregar instrumentais. Verifique a conexão.');
+        updatePreview();
+        return;
+      }
+      isLoadingInst = false;
+    }
+
+    const snap = DashboardRenderer.getExportSnapshot();
+    populateSectorSelect(snap, readFilters(), prevSector || snapBefore.selectedSector || '');
+    updatePreview();
+  }
+
+  function onScopeOrFilterChange(refreshSectors = false) {
+    noticeMsg = '';
+    const snap = DashboardRenderer.getExportSnapshot();
+    const filters = readFilters();
+    if (refreshSectors) {
+      populateSectorSelect(snap, filters, filters.sector);
+    }
+    updatePreview();
+  }
+
+  function applyPreset(preset) {
+    noticeMsg = '';
+    const prevSector = $('expSector')?.value || '';
+    $('expStatus').value = 'pending';
+    if (preset === 'extravio') {
+      $('expSesa').value = 'C';
+    }
+    const snap = DashboardRenderer.getExportSnapshot();
+    populateSectorSelect(snap, readFilters(), prevSector);
+    updatePreview();
+  }
+
+  function handleDownload() {
+    if (isLoadingInst || isDownloading) return;
+    const snap = DashboardRenderer.getExportSnapshot();
+    if (!snap.ready) return;
+    const filters = readFilters();
+    const rawRows = collectRows(filters, snap);
+    if (!rawRows.length) return;
+
+    const btn = $('btnExpDownloadCsv');
+    isDownloading = true;
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = 'Gerando CSV...';
+    }
+    try {
+      const sorted = sortRows(rawRows, filters.sort);
+      const csv = buildCsv(sorted, { snapshot: snap, filters });
+      const filename = buildFilename(filters, snap, new Date());
+      downloadCsvSafe(csv, filename);
+      toast(`Planilha exportada (${sorted.length.toLocaleString('pt-BR')} ${sorted.length === 1 ? 'item' : 'itens'}).`);
+    } finally {
+      setTimeout(() => {
+        isDownloading = false;
+        if (btn) btn.textContent = 'Baixar CSV (Excel)';
+        if (modalOpen) updatePreview();
+      }, 400);
+    }
+  }
+
+  function handleCopySummary() {
+    if (isLoadingInst) return;
+    const snap = DashboardRenderer.getExportSnapshot();
+    if (!snap.ready) return;
+    const filters = readFilters();
+    const rows = collectRows(filters, snap);
+    if (!rows.length) return;
+    const summary = summarizeRows(rows);
+    const text = buildSummaryText(filters, summary, snap);
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      navigator.clipboard.writeText(text)
+        .then(() => toast('Resumo copiado para colar no WhatsApp!'))
+        .catch(() => prompt('Copie o resumo:', text));
+    } else {
+      prompt('Copie o resumo:', text);
+    }
+  }
+
+  function init() {
+    if (initialized) return;
+    initialized = true;
+    const modal = $('dashExportModal');
+    if (!modal) return;
+
+    $('btnExpClose').onclick = closeModal;
+    $('btnExpCancel').onclick = closeModal;
+    modal.addEventListener('click', (ev) => {
+      if (ev.target === modal) closeModal();
+    });
+    document.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape' && modalOpen) closeModal();
+    });
+
+    $('btnExpPresetPending').onclick = () => applyPreset('pending');
+    $('btnExpPresetExtravio').onclick = () => applyPreset('extravio');
+    $('expSector').onchange = () => onScopeOrFilterChange(false);
+    $('expStatus').onchange = () => onScopeOrFilterChange(true);
+    $('expSesa').onchange = () => onScopeOrFilterChange(true);
+    $('expSort').onchange = () => onScopeOrFilterChange(false);
+    $('expIncludeInst').onchange = (e) => onIncludeInstChange(Boolean(e.target.checked));
+    $('btnExpDownloadCsv').onclick = handleDownload;
+    $('btnExpCopySummary').onclick = handleCopySummary;
+  }
+
+  return {
+    init,
+    openModal,
+    closeModal,
+    isOpen: () => modalOpen,
+    refreshPreviewOnly,
+    registerColumns,
+    clearExtraColumns,
+    getColumns,
+    collectRows,
+    sortRows,
+    summarizeRows,
+    buildCsv,
+    buildFilename,
+    buildSummaryText,
+    _helpers: { csvEscape, csvSafeTextCell, csvExcelTextCell, csvCurrencyBrCell, formatCell }
   };
 })();
 
@@ -2002,6 +2684,7 @@ const SessionManager = (() => {
     if (view !== 'dashboard') {
       stopDashPolling();
       DashboardRenderer.exitTvMode();
+      if (typeof DashboardExporter !== 'undefined') DashboardExporter.closeModal();
     }
     document.body.classList.toggle('dash-wide', view === 'dashboard');
     $('portalView').classList.toggle('hidden', view !== 'portal');
@@ -4232,6 +4915,8 @@ $('btnDashToPortal').onclick = () => {
 
 // Eventos do Painel ScanDisk + Setores + Modo TV
 $('btnTvMode').onclick = () => DashboardRenderer.toggleTvMode();
+$('btnOpenDashExport').onclick = () => DashboardExporter.openModal();
+DashboardExporter.init();
 $('btnClearSectorFilter').onclick = () => DashboardRenderer.clearSectorFilter();
 $('sectorSort').onchange = (e) => DashboardRenderer.setSectorSort(e.target.value);
 $('sectorFilterInput').oninput = (e) => DashboardRenderer.setSectorSearch(e.target.value);
