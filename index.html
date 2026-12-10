@@ -157,6 +157,34 @@ footer{font-size:11px;color:#63756f;text-align:center;padding:8px 12px 24px}
 .exp-actions>*{flex:1;min-width:120px}
 .exp-field-disabled{opacity:.55;pointer-events:none}
 
+/* Fase de Justificativas (Ciclo E) */
+body.justif-wide main{max-width:1120px}
+.justif-mgr-box{margin-top:12px;padding-top:12px;border-top:1px dashed #c8dad4}
+.justif-filters{display:grid;grid-template-columns:1fr;gap:8px;margin-bottom:10px}
+@media(min-width:600px){.justif-filters{grid-template-columns:repeat(2,1fr)}}
+@media(min-width:920px){.justif-filters{grid-template-columns:repeat(3,1fr)}}
+.justif-filters label{margin:0 0 4px}
+.justif-filters input,.justif-filters select{min-height:38px;padding:7px 10px;font-size:14px}
+.justif-batch-bar{position:sticky;top:72px;z-index:4;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;padding:9px 12px;border-radius:11px;background:#123b35;color:#fff;margin-bottom:10px;box-shadow:0 4px 14px rgba(12,32,27,.2)}
+.justif-batch-bar .btn-sm{min-height:32px}
+.justif-list{display:grid;gap:9px}
+.justif-item{background:#f9fbfa;border:1px solid #d8e4e0;border-radius:11px;padding:11px;display:grid;gap:6px}
+.justif-item.is-returned{border-color:#d97706;background:#fffbeb}
+.justif-item.is-accepted{border-color:#86efac;background:#f4fbf6}
+.justif-item.is-located{border-color:#93c5fd;background:#eff6ff}
+.justif-item-top{display:flex;justify-content:space-between;align-items:flex-start;gap:10px}
+.justif-check{width:20px;height:20px;min-height:0;margin:2px 0 0;accent-color:#146b55;flex-shrink:0;cursor:pointer}
+.justif-item-main{flex:1;min-width:0}
+.justif-item-main strong{display:block;font-size:14px;color:#172b28;word-break:break-word}
+.justif-item-main small{display:block;font-size:12px;color:#556b65;line-height:1.4;margin-top:2px}
+.justif-prev-box{background:#fff;border:1px solid #dce6e2;border-radius:8px;padding:8px 10px;font-size:12px;color:#2c463f;line-height:1.4}
+.justif-obs-box{background:#fef3c7;border:1px solid #f59e0b;border-radius:8px;padding:8px 10px;font-size:12px;color:#78350f;line-height:1.4}
+.justif-card-actions{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.pill.jst-pend{background:#dbeafe;color:#1e40af}
+.pill.jst-ok{background:#dcfce7;color:#166534}
+.pill.jst-dev{background:#fef3c7;color:#92400e;border:1px solid #f59e0b}
+.pill.jst-none{background:#fdeceb;color:#9c3424}
+
 /* Modo TV */
 body.tv-mode main{max-width:100%;padding:12px 18px}
 body.tv-mode .tv-hide,body.tv-mode footer{display:none!important}
@@ -257,6 +285,36 @@ body.tv-mode .sector-list{max-height:58vh}
           </div>
           <button type="button" class="danger" id="btnEndSession" style="width:100%;margin-top:8px">Encerrar Sessão do Dia</button>
         </div>
+
+        <div id="managerJustifBox" class="justif-mgr-box hidden">
+          <div class="session-bar" style="margin-bottom:6px">
+            <strong style="font-size:14px;color:#123b35">📝 Fase de Justificativas (Controladoria)</strong>
+            <span id="mgrJustifStatusPill" class="pill">Inativa</span>
+          </div>
+          <label for="mgrJustifInvSelect" style="margin-top:4px">Inventário</label>
+          <select id="mgrJustifInvSelect"></select>
+
+          <div id="mgrJustifActiveState" class="hidden">
+            <div class="session-code-box" style="margin:8px 0">
+              <small>Código de Justificativas (Aberto)</small>
+              <b id="mgrJustifCodeValue">J-------</b>
+            </div>
+            <p id="mgrJustifMeta" class="hint" style="text-align:center;margin:2px 0 8px"></p>
+            <label for="mgrJustifWaSector" style="margin-top:4px">Filtrar setor no link de cobrança (opcional)</label>
+            <select id="mgrJustifWaSector"><option value="">Todos os setores (link geral)</option></select>
+            <div class="row" style="margin-top:8px">
+              <button type="button" class="secondary btn-sm" id="btnMgrCopyJustifCode">Copiar código</button>
+              <button type="button" class="secondary btn-sm" id="btnMgrCopyJustifLink">Copiar link</button>
+              <button type="button" class="secondary btn-sm" id="btnMgrShareJustifWa">WhatsApp</button>
+            </div>
+            <button type="button" class="danger btn-sm" id="btnMgrCloseJustif" style="width:100%;margin-top:8px">Encerrar Justificativas</button>
+          </div>
+
+          <div id="mgrJustifInactiveState">
+            <p id="mgrJustifClosedMeta" class="hint" style="margin:6px 0 8px">Nenhum código de justificativas aberto para este inventário.</p>
+            <button type="button" class="primary" id="btnMgrOpenJustif" style="width:100%">📝 Gerar / Abrir Código de Justificativas</button>
+          </div>
+        </div>
       </div>
 
       <button type="button" class="portal-btn" id="openJoinBtn">
@@ -280,6 +338,22 @@ body.tv-mode .sector-list{max-height:58vh}
         <input id="watchCode" maxlength="20" autocapitalize="characters" autocomplete="off" spellcheck="false" placeholder="Ex.: A7K9M2 ou INV-2026-01" style="text-transform:uppercase;letter-spacing:.1em;font-weight:700;text-align:center">
         <p class="hint" style="margin:6px 0 0">Funciona tanto durante a coleta ao vivo quanto para consulta após o encerramento.</p>
         <button type="button" class="primary" id="btnWatchSession" style="width:100%;margin-top:10px">Abrir Painel</button>
+      </div>
+
+      <button type="button" class="portal-btn" id="openJustifBtn">
+        <strong>📝 Justificar Pendências</strong>
+        <span>Acesso para gestores de setor justificarem itens pendentes ou não localizados com o código da Controladoria.</span>
+      </button>
+
+      <div id="justifJoinPanel" class="portal-sub hidden">
+        <div id="justifDeepLinkHint" class="banner info hidden" style="margin-bottom:8px"></div>
+        <label for="justifJoinCode" style="margin-top:0">Código de justificativas (ex.: J-7K9M2P)</label>
+        <input id="justifJoinCode" maxlength="10" autocapitalize="characters" autocomplete="off" spellcheck="false" placeholder="Ex.: J-7K9M2P" style="text-transform:uppercase;letter-spacing:.12em;font-weight:700;text-align:center">
+        <label for="justifRespName">Nome completo do gestor responsável</label>
+        <input id="justifRespName" autocomplete="name" placeholder="Ex.: Maria Aparecida Silva">
+        <label for="justifRespContact">Cargo / Setor ou E-mail</label>
+        <input id="justifRespContact" autocomplete="email" placeholder="Ex.: Coord. UTI Adulto ou maria@hejsn.org">
+        <button type="button" class="primary" id="btnEnterJustif" style="width:100%;margin-top:10px">Entrar nas Justificativas</button>
       </div>
     </div>
 
@@ -441,6 +515,7 @@ body.tv-mode .sector-list{max-height:58vh}
             <div class="stat"><b id="dashActiveWorkers">0</b><span>Coletores</span></div>
             <div class="stat"><b id="dashConferido">0</b><span>Conferidos OK</span></div>
           </div>
+          <div id="dashJustifSummaryBar" class="banner info hidden" style="margin:10px 0 0"></div>
         </div>
 
         <div class="dash-subcard">
@@ -590,12 +665,24 @@ body.tv-mode .sector-list{max-height:58vh}
         </div>
       </div>
 
-      <div class="exp-grid">
+      <div class="exp-grid two-col">
         <div>
           <label for="expSort">Ordenação da planilha</label>
           <select id="expSort">
             <option value="locality">Varredura por localidade (Setor → Localidade → Plaqueta)</option>
             <option value="value_desc">Prioridade financeira (Maior Valor Bruto SESA primeiro)</option>
+          </select>
+        </div>
+        <div id="expJustifWrap">
+          <label for="expJustif">Justificativas</label>
+          <select id="expJustif">
+            <option value="all">Todas</option>
+            <option value="sem_justif">Sem justificativa</option>
+            <option value="ja_justif">Já justificados</option>
+            <option value="pendente_analise">Pendente análise</option>
+            <option value="aceita">Aceita pela Controladoria</option>
+            <option value="devolvida">Devolvida pela Controladoria</option>
+            <option value="loc_after">Localizado após justificativa</option>
           </select>
         </div>
       </div>
@@ -613,6 +700,145 @@ body.tv-mode .sector-list{max-height:58vh}
         <button type="button" class="primary" id="btnExpDownloadCsv">Baixar CSV (Excel)</button>
         <button type="button" class="secondary" id="btnExpCopySummary">Copiar resumo</button>
         <button type="button" class="secondary" id="btnExpCancel">Fechar</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ======================================================================= -->
+  <!-- FASE DE JUSTIFICATIVAS DE PENDÊNCIAS (CICLO E)                          -->
+  <!-- ======================================================================= -->
+  <section id="justifView" class="card wide hidden">
+    <div class="session-bar" style="margin-bottom:10px">
+      <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+        <h2 style="margin:0">Justificativas de Pendências</h2>
+        <span id="justifInvPill" class="pill ok">—</span>
+        <span id="justifWindowBadge" class="pill">—</span>
+        <span id="justifProfilePill" class="pill info">—</span>
+      </div>
+      <div class="session-bar-actions">
+        <button type="button" class="secondary btn-sm" id="btnJustifEditProfile">Trocar perfil</button>
+        <button type="button" class="secondary btn-sm" id="btnJustifShareLink">Copiar link</button>
+        <button type="button" class="primary btn-sm" id="btnJustifRefresh">Atualizar</button>
+        <button type="button" class="secondary btn-sm" id="btnJustifPortal">Portal</button>
+      </div>
+    </div>
+
+    <div id="justifReadOnlyBanner" class="banner warn hidden"></div>
+    <div id="justifReturnedBanner" class="banner warn hidden">
+      <span id="justifReturnedText"></span>
+      <button type="button" class="secondary btn-sm" id="btnJustifFilterReturned" style="margin-left:8px">Ver devolvidas</button>
+    </div>
+    <div id="justifExtravioBanner" class="banner info hidden"></div>
+
+    <div class="stats" style="margin-bottom:10px">
+      <div class="stat"><b id="jstKpiTotal">0</b><span>Elegíveis no filtro</span></div>
+      <div class="stat"><b id="jstKpiSem">0</b><span>Sem justificativa</span></div>
+      <div class="stat"><b id="jstKpiJa">0</b><span>Já justificados</span></div>
+      <div class="stat"><b id="jstKpiDev">0</b><span>Devolvidas</span></div>
+    </div>
+
+    <div class="justif-filters">
+      <div>
+        <label for="justifSector">Setor</label>
+        <select id="justifSector"><option value="">Todos os setores</option></select>
+      </div>
+      <div>
+        <label for="justifScope">Categoria</label>
+        <select id="justifScope">
+          <option value="regular">Bens Regulares (12.208)</option>
+          <option value="inst">Instrumentais (8.880 · sob demanda)</option>
+          <option value="sesa_only">Só na SESA (309)</option>
+          <option value="all">Todos os escopos</option>
+        </select>
+      </div>
+      <div>
+        <label for="justifSesaFilter">Status SESA</label>
+        <select id="justifSesaFilter">
+          <option value="all">Todos</option>
+          <option value="C">Extravio 897130201</option>
+          <option value="P">Patrimonial SESA</option>
+          <option value="N">Só no MV</option>
+        </select>
+      </div>
+      <div>
+        <label for="justifStatusFilter">Situação da justificativa</label>
+        <select id="justifStatusFilter">
+          <option value="all">Todas as situações</option>
+          <option value="sem_justif">Sem justificativa</option>
+          <option value="ja_justif">Já justificado (todos)</option>
+          <option value="pendente_analise">Pendente análise</option>
+          <option value="aceita">Aceita pela Controladoria</option>
+          <option value="devolvida">Devolvida pela Controladoria</option>
+        </select>
+      </div>
+      <div>
+        <label for="justifSort">Ordenação</label>
+        <select id="justifSort">
+          <option value="priority">Prioridade (Devolvidas → Extravio SESA → Maior valor)</option>
+          <option value="value_desc">Maior Valor Bruto SESA</option>
+          <option value="locality">Setor → Localidade → Plaqueta</option>
+        </select>
+      </div>
+      <div>
+        <label for="justifSearch">Busca rápida</label>
+        <input id="justifSearch" placeholder="Plaqueta, código ou descrição...">
+      </div>
+    </div>
+
+    <div id="justifBatchBar" class="justif-batch-bar hidden">
+      <span id="justifSelInfo" style="font-size:13px;font-weight:700">0 selecionado(s)</span>
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        <button type="button" class="secondary btn-sm" id="btnJustifSelVisible">Marcar visíveis</button>
+        <button type="button" class="secondary btn-sm" id="btnJustifClearSel">Limpar</button>
+        <button type="button" class="primary btn-sm" id="btnJustifOpenBatch" style="background:#1e8e6e">Justificar selecionados</button>
+      </div>
+    </div>
+
+    <div id="justifList" class="justif-list">
+      <p class="hint">Carregando itens pendentes...</p>
+    </div>
+
+    <div id="justifLoadMoreWrap" class="hidden" style="margin-top:10px;text-align:center">
+      <p id="justifListInfo" class="hint" style="margin:0 0 8px"></p>
+      <button type="button" class="secondary" id="btnJustifLoadMore">Carregar mais 50 itens</button>
+    </div>
+  </section>
+
+  <!-- Modal de Registro / Correção de Justificativa -->
+  <div id="justifFormModal" class="dash-modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="justifModalTitle">
+    <div class="dash-modal">
+      <div class="dash-modal-head">
+        <h2 id="justifModalTitle" style="margin:0">Registrar justificativa</h2>
+        <button type="button" class="dash-modal-close" id="btnJustifModalClose" aria-label="Fechar">×</button>
+      </div>
+      <div id="justifModalContext" class="banner info" style="margin-bottom:8px"></div>
+      <div id="justifModalReturnedBox" class="justif-obs-box hidden" style="margin-bottom:8px"></div>
+
+      <label for="justifMotivo">Motivo padronizado (obrigatório)</label>
+      <select id="justifMotivo"></select>
+
+      <div id="justifDocTextWrap" class="hidden">
+        <label id="justifDocTextLabel" for="justifDocText">Documento / Referência</label>
+        <input id="justifDocText" placeholder="">
+      </div>
+
+      <div id="justifDocSectorWrap" class="hidden">
+        <label for="justifDocSectorSelect">Setor de destino / empréstimo (obrigatório)</label>
+        <select id="justifDocSectorSelect"></select>
+        <div id="justifDocOtherWrap" class="hidden">
+          <label for="justifDocOtherInput">Especifique o setor / destino externo (obrigatório)</label>
+          <input id="justifDocOtherInput" placeholder="Ex.: Secretaria de Saúde (SESA) / Oficina externa">
+        </div>
+      </div>
+
+      <label id="justifDetailLabel" for="justifDetalhamento">Detalhamento / observação</label>
+      <textarea id="justifDetalhamento" placeholder="Descreva informações complementares para prestação de contas..."></textarea>
+
+      <div id="justifSubmitProgress" class="banner info hidden" style="margin-top:10px;margin-bottom:0"></div>
+
+      <div class="exp-actions">
+        <button type="button" class="primary" id="btnJustifSubmit">Salvar justificativa</button>
+        <button type="button" class="secondary" id="btnJustifModalCancel">Cancelar</button>
       </div>
     </div>
   </div>

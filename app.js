@@ -14,6 +14,85 @@ const SESSION_KEY = 'inventario-patrimonial-v2-session';
 const CONN_KEY = 'inventario-patrimonial-v2-conn';
 const DEVICE_KEY = 'inventario-patrimonial-v2-device';
 const AUTH_KEY = 'inventario-patrimonial-v2-session-auth';
+const JUSTIF_PROFILE_KEY = 'inventario-patrimonial-v2-justif-profile';
+const JUSTIF_SESSION_KEY = 'inventario-patrimonial-v2-justif-session';
+const JUSTIF_BATCH_CHUNK_SIZE = 50;
+const JUSTIF_MAX_SELECTION = 200;
+const JUSTIF_PAGE_SIZE = 50;
+const JUSTIF_OTHER_SECTOR_VAL = '__OUTRO__';
+const JUSTIF_TRANSFER_MOTIVO = 'Transferido ou emprestado para outro setor';
+const JUSTIF_OTHER_MOTIVO = 'Outro motivo';
+const JUSTIF_MOTIVOS = [
+  {
+    value: 'Em manutenção (Engenharia Clínica / TI / externa)',
+    docType: 'text',
+    docLabel: 'Nº OS / chamado técnico (opcional)',
+    docPlaceholder: 'Ex.: OS 4512 / Chamado TI 908',
+    detailRequired: false
+  },
+  {
+    value: JUSTIF_TRANSFER_MOTIVO,
+    docType: 'sector',
+    docLabel: 'Setor de destino / empréstimo (obrigatório)',
+    docPlaceholder: '',
+    detailRequired: false
+  },
+  {
+    value: 'Baixado / inservível / descartado sem baixa no MV',
+    docType: 'text',
+    docLabel: 'Nº processo / termo de baixa (opcional)',
+    docPlaceholder: 'Ex.: Processo SEI / Termo nº...',
+    detailRequired: false
+  },
+  {
+    value: 'Bem presente sem plaqueta ou etiqueta ilegível (possível sobra física)',
+    docType: 'text',
+    docLabel: 'Código provisório SP-... ou referência (opcional)',
+    docPlaceholder: 'Ex.: SP-ABC12 / Sala 03',
+    detailRequired: false
+  },
+  {
+    value: 'Suspeita de extravio / furto',
+    docType: 'text',
+    docLabel: 'Nº BO / ocorrência (opcional)',
+    docPlaceholder: 'Ex.: BO 12345/2026',
+    detailRequired: false
+  },
+  {
+    value: JUSTIF_OTHER_MOTIVO,
+    docType: 'text',
+    docLabel: 'Documento / referência (opcional)',
+    docPlaceholder: 'Se houver, informe protocolo ou documento',
+    detailRequired: true
+  }
+];
+
+function normalizeJustifCodeClient(val) {
+  const s = String(val || '').trim().toUpperCase().replace(/\s+/g, '');
+  if (/^J[A-Z0-9]{6}$/.test(s)) return `J-${s.slice(1)}`;
+  return s;
+}
+
+function normalizeJustifCtrlStatusClient(val) {
+  const raw = String(val || '').trim();
+  if (!raw) return 'Pendente análise';
+  const low = raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+  if (low.startsWith('pendente')) return 'Pendente análise';
+  if (low.startsWith('aceit')) return 'Aceita';
+  if (low.startsWith('devolvid')) return 'Devolvida';
+  if (low.startsWith('substitu')) return 'Substituída';
+  return raw;
+}
+
+function buildJustifDeepLink(justifCode, sector = '') {
+  const code = normalizeJustifCodeClient(justifCode);
+  const baseUrl = `${location.origin}${location.pathname}`;
+  if (!code) return baseUrl;
+  const qs = [`justif=${encodeURIComponent(code)}`];
+  const sec = String(sector || '').trim();
+  if (sec) qs.push(`setor=${encodeURIComponent(sec)}`);
+  return `${baseUrl}?${qs.join('&')}`;
+}
 
 const $ = (id) => document.getElementById(id);
 const uniq = (arr) => [...new Set(arr.filter((x) => String(x ?? '').trim()).map((x) => String(x).trim()))]
@@ -375,6 +454,9 @@ async function ensureInstrumentaisLoaded() {
       if (typeof DashboardRenderer !== 'undefined' && typeof DashboardRenderer.onInstLoaded === 'function') {
         DashboardRenderer.onInstLoaded();
       }
+      if (typeof JustificationManager !== 'undefined' && typeof JustificationManager.onInstLoaded === 'function') {
+        JustificationManager.onInstLoaded();
+      }
       return INST_BASE;
     } catch (err) {
       instLoadingPromise = null;
@@ -405,6 +487,21 @@ async function loadCatalog() {
 
   initSelect('sector', sectors);
   initSelect('noTagSector', sectors);
+  initSelect('mgrJustifWaSector', sectors);
+  const docSecSel = $('justifDocSectorSelect');
+  if (docSecSel) {
+    docSecSel.innerHTML = '<option value="">Selecione o setor de destino</option>';
+    for (const s of sectors) {
+      const o = document.createElement('option');
+      o.value = s;
+      o.textContent = s;
+      docSecSel.append(o);
+    }
+    const otherOpt = document.createElement('option');
+    otherOpt.value = JUSTIF_OTHER_SECTOR_VAL;
+    otherOpt.textContent = 'Outro / Externo';
+    docSecSel.append(otherOpt);
+  }
   loadSession();
   updateLocation();
   const sesaOnlySuffix = SESA_ONLY.length ? ` · +${SESA_ONLY.length.toLocaleString('pt-BR')} Só na SESA` : '';
@@ -412,6 +509,9 @@ async function loadCatalog() {
   $('lookup').textContent = 'Localizar patrimônio';
   $('lookup').disabled = false;
   DashboardRenderer.onCatalogReady();
+  if (typeof JustificationManager !== 'undefined' && typeof JustificationManager.onCatalogReady === 'function') {
+    JustificationManager.onCatalogReady();
+  }
   await refresh();
 }
 
@@ -1037,6 +1137,13 @@ const DashboardRenderer = (() => {
   let instMissingSet = new Set();
   let sesaOnlyFoundSet = new Set();
   let noTagItems = [];
+  let justifSummary = null;
+  let justifPendingSet = new Set();
+  let justifAcceptedSet = new Set();
+  let justifReturnedSet = new Set();
+  let justifDetailsMap = new Map();
+  let justifDetailsInvId = '';
+  let justifFetchPromise = null;
 
   let includeInstrumentais = false;
   let sesaFilter = 'all'; // all | C | P | N | sesa_only
@@ -1115,6 +1222,10 @@ const DashboardRenderer = (() => {
       typeof apiData.instDivergentCsv === 'string' ? hashStr(apiData.instDivergentCsv) : '',
       typeof apiData.instMissingCsv === 'string' ? hashStr(apiData.instMissingCsv) : '',
       typeof apiData.sesaOnlyFoundCsv === 'string' ? hashStr(apiData.sesaOnlyFoundCsv) : hashList(apiData.sesaOnlyFoundCodes),
+      typeof apiData.justifPendingCsv === 'string' ? hashStr(apiData.justifPendingCsv) : '',
+      typeof apiData.justifAcceptedCsv === 'string' ? hashStr(apiData.justifAcceptedCsv) : '',
+      typeof apiData.justifReturnedCsv === 'string' ? hashStr(apiData.justifReturnedCsv) : '',
+      apiData.justifSummary ? `${apiData.justifSummary.status || ''}|${apiData.justifSummary.totalActive || 0}|${apiData.justifSummary.pendente || 0}|${apiData.justifSummary.aceita || 0}|${apiData.justifSummary.devolvida || 0}|${apiData.justifSummary.locatedAfterJustif || 0}` : '',
       hashList(apiData.noTagItems, (x) =>
         `${x?.tempCode || ''}|${x?.setor || ''}|${x?.descricao || ''}|${x?.conservacao || ''}|${x?.observacao || ''}|${x?.worker || ''}|${x?.datetime || ''}|${x?.sessionCode || ''}`
       ),
@@ -1240,6 +1351,15 @@ const DashboardRenderer = (() => {
     instDivergentSet = parseCodeSet(apiData.instDivergentCsv, apiData.instDivergentCodes);
     instMissingSet = parseCodeSet(apiData.instMissingCsv, apiData.instMissingCodes);
     sesaOnlyFoundSet = parseCodeSet(apiData.sesaOnlyFoundCsv, apiData.sesaOnlyFoundCodes);
+    justifSummary = apiData.justifSummary || null;
+    justifPendingSet = parseCodeSet(apiData.justifPendingCsv);
+    justifAcceptedSet = parseCodeSet(apiData.justifAcceptedCsv);
+    justifReturnedSet = parseCodeSet(apiData.justifReturnedCsv);
+    const nextInvId = String(apiData?.inventory?.inventarioId || '').trim().toUpperCase();
+    if (nextInvId && nextInvId !== justifDetailsInvId) {
+      justifDetailsMap = new Map();
+      justifDetailsInvId = nextInvId;
+    }
     noTagItems = (Array.isArray(apiData.noTagItems) ? apiData.noTagItems : []).map((x) => ({
       _isNoTag: true,
       CODIGO: String(x.tempCode || '').trim(),
@@ -1379,6 +1499,7 @@ const DashboardRenderer = (() => {
     </div>`).join('') : 'Nenhuma conferência registrada neste inventário.';
 
     renderSesaPanel();
+    renderJustifSummaryBar();
     renderSectors();
     renderCanvas();
     if (selectedCodigo) showAssetDetailByCodigo(selectedCodigo, false);
@@ -1386,6 +1507,132 @@ const DashboardRenderer = (() => {
     if (typeof DashboardExporter !== 'undefined' && DashboardExporter.isOpen()) {
       DashboardExporter.refreshPreviewOnly();
     }
+  }
+
+  function parseJustifBundleRows(fields, rows) {
+    const map = new Map();
+    const f = Array.isArray(fields) ? fields : [];
+    const idxCod = f.indexOf('CODIGO') >= 0 ? f.indexOf('CODIGO') : 0;
+    const idxMot = f.indexOf('MOTIVO_PADRAO') >= 0 ? f.indexOf('MOTIVO_PADRAO') : 1;
+    const idxDoc = f.indexOf('DOC_REFERENCIA') >= 0 ? f.indexOf('DOC_REFERENCIA') : 2;
+    const idxDet = f.indexOf('DETALHAMENTO') >= 0 ? f.indexOf('DETALHAMENTO') : 3;
+    const idxNome = f.indexOf('RESPONSAVEL_NOME') >= 0 ? f.indexOf('RESPONSAVEL_NOME') : 4;
+    const idxCont = f.indexOf('RESPONSAVEL_CONTATO') >= 0 ? f.indexOf('RESPONSAVEL_CONTATO') : 5;
+    const idxDt = f.indexOf('DATA_HORA_SERVIDOR') >= 0 ? f.indexOf('DATA_HORA_SERVIDOR') : 6;
+    const idxVer = f.indexOf('VERSAO') >= 0 ? f.indexOf('VERSAO') : 7;
+    const idxCtrl = f.indexOf('STATUS_CONTROLADORIA') >= 0 ? f.indexOf('STATUS_CONTROLADORIA') : 8;
+    const idxObs = f.indexOf('OBS_CONTROLADORIA') >= 0 ? f.indexOf('OBS_CONTROLADORIA') : 9;
+    for (const r of (Array.isArray(rows) ? rows : [])) {
+      const cod = String(r?.[idxCod] ?? '').trim();
+      if (!cod) continue;
+      map.set(cod, {
+        codigo: cod,
+        motivoPadrao: String(r[idxMot] ?? '').trim(),
+        docReferencia: String(r[idxDoc] ?? '').trim(),
+        detalhamento: String(r[idxDet] ?? '').trim(),
+        responsavelNome: String(r[idxNome] ?? '').trim(),
+        responsavelContato: String(r[idxCont] ?? '').trim(),
+        dataHoraServidor: String(r[idxDt] ?? '').trim(),
+        versao: Number(r[idxVer] ?? 1) || 1,
+        statusControladoria: normalizeJustifCtrlStatusClient(r[idxCtrl]),
+        obsControladoria: String(r[idxObs] ?? '').trim()
+      });
+    }
+    return map;
+  }
+
+  function setJustifDetails(invId, fields, rows) {
+    justifDetailsInvId = String(invId || '').trim().toUpperCase();
+    justifDetailsMap = parseJustifBundleRows(fields, rows);
+  }
+
+  async function ensureJustifDetails(forceRefresh = false) {
+    const invId = String(lastApiData?.inventory?.inventarioId || '').trim().toUpperCase();
+    if (!invId || !navigator.onLine) return false;
+    if (!forceRefresh && justifDetailsInvId === invId && justifDetailsMap.size > 0) return true;
+    if (justifFetchPromise && !forceRefresh) return justifFetchPromise;
+    const p = (async () => {
+      try {
+        const data = await postApi('getJustifBundle', { inventarioId: invId, forceRefresh });
+        if (!data || !data.ok) return false;
+        setJustifDetails(data.inventarioId || invId, data.justifFields, data.justifRows);
+        return true;
+      } catch {
+        return false;
+      } finally {
+        if (justifFetchPromise === p) justifFetchPromise = null;
+      }
+    })();
+    justifFetchPromise = p;
+    return p;
+  }
+
+  function getJustifCategoryForRow(codStr, isPhysicallyLocated) {
+    const cod = String(codStr || '').trim();
+    const detail = justifDetailsMap.get(cod) || null;
+    const hasSet = justifAcceptedSet.has(cod) || justifReturnedSet.has(cod) || justifPendingSet.has(cod);
+    if (isPhysicallyLocated) {
+      return (detail || hasSet) ? 'loc_after' : 'sem_justif';
+    }
+    if (!detail && !hasSet) return 'sem_justif';
+    const rawSt = detail
+      ? detail.statusControladoria
+      : (justifAcceptedSet.has(cod) ? 'Aceita' : (justifReturnedSet.has(cod) ? 'Devolvida' : 'Pendente análise'));
+    const norm = normalizeJustifCtrlStatusClient(rawSt);
+    if (norm === 'Aceita') return 'aceita';
+    if (norm === 'Devolvida') return 'devolvida';
+    return 'pendente_analise';
+  }
+
+  function renderJustifSummaryBar() {
+    const el = $('dashJustifSummaryBar');
+    if (!el) return;
+    const js = justifSummary;
+    if (!js || (!js.hasCode && !js.totalActive && !js.locatedAfterJustif)) {
+      el.classList.add('hidden');
+      el.textContent = '';
+      return;
+    }
+    const stLabel = js.status === 'ABERTA' ? 'Janela ABERTA' : (js.status === 'ENCERRADA' ? 'Janela ENCERRADA' : 'Sem código ativo');
+    const parts = [
+      `Justificativas (${stLabel}): ${Number(js.totalActive || 0).toLocaleString('pt-BR')} ativa(s)`,
+      `Pendente análise: ${Number(js.pendente || 0).toLocaleString('pt-BR')}`,
+      `Aceitas: ${Number(js.aceita || 0).toLocaleString('pt-BR')}`,
+      `Devolvidas: ${Number(js.devolvida || 0).toLocaleString('pt-BR')}`
+    ];
+    if (Number(js.locatedAfterJustif || 0) > 0) {
+      parts.push(`Localizados após justif.: ${Number(js.locatedAfterJustif).toLocaleString('pt-BR')}`);
+    }
+    el.className = Number(js.devolvida || 0) > 0 ? 'banner warn' : 'banner info';
+    el.textContent = parts.join(' · ');
+    el.classList.remove('hidden');
+  }
+
+  function renderDetailJustifHtml(codStr, isPhysicallyLocated) {
+    const detail = justifDetailsMap.get(codStr) || null;
+    const inSets = justifAcceptedSet.has(codStr) || justifReturnedSet.has(codStr) || justifPendingSet.has(codStr);
+    if (!detail && !inSets) return '';
+    if (!detail && inSets) {
+      ensureJustifDetails(false).then((ok) => {
+        if (ok && selectedCodigo === codStr) showAssetDetailByCodigo(codStr, false);
+      });
+      return '<div class="justif-prev-box" style="margin-top:8px"><small>Carregando detalhes da justificativa...</small></div>';
+    }
+    const stNorm = normalizeJustifCtrlStatusClient(detail.statusControladoria);
+    const pillCls = isPhysicallyLocated
+      ? 'info'
+      : (stNorm === 'Aceita' ? 'jst-ok' : (stNorm === 'Devolvida' ? 'jst-dev' : 'jst-pend'));
+    const pillTxt = isPhysicallyLocated ? 'Localizado após justificativa' : `Justificativa: ${stNorm}`;
+    return `<div class="justif-prev-box" style="margin-top:8px">
+      <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:4px">
+        <span class="pill ${pillCls}">${safe(pillTxt)}</span>
+        <small>v${detail.versao || 1} · ${safe(detail.dataHoraServidor || '')}</small>
+      </div>
+      <strong>${safe(detail.motivoPadrao)}</strong>${detail.docReferencia ? ` · Ref.: ${safe(detail.docReferencia)}` : ''}
+      ${detail.detalhamento ? `<small style="margin-top:2px">${safe(detail.detalhamento)}</small>` : ''}
+      <small style="margin-top:2px">Responsável: ${safe(detail.responsavelNome)}${detail.responsavelContato ? ` (${safe(detail.responsavelContato)})` : ''}</small>
+      ${detail.obsControladoria ? `<div class="justif-obs-box" style="margin-top:6px"><strong>Obs. Controladoria:</strong> ${safe(detail.obsControladoria)}</div>` : ''}
+    </div>`;
   }
 
   function getSectorStatsList() {
@@ -1689,12 +1936,13 @@ const DashboardRenderer = (() => {
             <small>SETOR SESA: ${safe(item.SETOR)}${item.CATEGORIA_INVENTARIO ? ` · ${safe(item.CATEGORIA_INVENTARIO)}` : ''}${valStr ? ` · Valor Bruto SESA: ${safe(valStr)}` : ''}</small>
           </div>
           <button type="button" class="secondary btn-sm" id="btnCloseMatrixDetail">Fechar</button>
-        </div>`;
+        </div>${renderDetailJustifHtml(String(item.CODIGO), isLoc)}`;
     } else {
       const st = getItemStatus(String(item.CODIGO), item._source === 'inst');
       const sb = getSesaBadgeInfo(item);
       const sesaPatFull = item.SESA_PAT || (/^\d{12}$/.test(item.PLAQUETA) ? `11${item.PLAQUETA}` : '');
       const valStr = formatBrl(item.VALOR_BRUTO);
+      const isLoc = st === 'found' || st === 'divergent';
       box.innerHTML = `
         <div class="asset-head">
           <div>
@@ -1708,7 +1956,7 @@ const DashboardRenderer = (() => {
             <small>SETOR: ${safe(item.SETOR)} · LOCALIDADE: ${safe(item.LOCALIDADE)}${valStr ? ` · Valor Bruto SESA: ${safe(valStr)}` : ''}</small>
           </div>
           <button type="button" class="secondary btn-sm" id="btnCloseMatrixDetail">Fechar</button>
-        </div>`;
+        </div>${renderDetailJustifHtml(String(item.CODIGO), isLoc)}`;
     }
     box.classList.remove('hidden');
     if (scrollIntoView) {
@@ -1880,7 +2128,14 @@ const DashboardRenderer = (() => {
       getItemStatus,
       isSesaOnlyFound: (codStr) => sesaOnlyFoundSet.has(String(codStr)),
       resolveSesaPatNumber,
-      getSesaDedupKey
+      getSesaDedupKey,
+      justifSummary,
+      justifDetailsMap,
+      justifPendingSet,
+      justifAcceptedSet,
+      justifReturnedSet,
+      getJustifDetail: (codStr) => justifDetailsMap.get(String(codStr)) || null,
+      getJustifCategoryForRow
     };
   }
 
@@ -1888,6 +2143,9 @@ const DashboardRenderer = (() => {
     onCatalogReady,
     onInstLoaded,
     applyData,
+    setJustifDetails,
+    ensureJustifDetails,
+    getJustifCategoryForRow,
     renderCanvas,
     handleCanvasTap,
     handleSectorCardClick,
@@ -1998,11 +2256,23 @@ const DashboardExporter = (() => {
     return 'Só no MV';
   }
 
+  function matchesJustifFilter(justifFilter, codStr, isPhysicallyLocated, snap) {
+    if (!justifFilter || justifFilter === 'all') return true;
+    const cat = typeof snap.getJustifCategoryForRow === 'function'
+      ? snap.getJustifCategoryForRow(codStr, isPhysicallyLocated)
+      : 'sem_justif';
+    if (justifFilter === 'ja_justif') {
+      return cat === 'pendente_analise' || cat === 'aceita' || cat === 'devolvida';
+    }
+    return cat === justifFilter;
+  }
+
   function collectRows(filters, snap) {
     if (!snap || !snap.ready) return [];
     const sector = String(filters?.sector || '').trim();
     const status = String(filters?.status || 'all').trim();
     const sesa = String(filters?.sesa || 'all').trim();
+    const justifFilter = String(filters?.justif || 'all').trim();
     const includeInst = Boolean(filters?.includeInst);
     const rows = [];
 
@@ -2041,15 +2311,18 @@ const DashboardExporter = (() => {
         if (sesa !== 'all' && a.SESA_STATUS !== sesa) continue;
 
         const isInst = a._source === 'inst';
-        const st = snap.getItemStatus(String(a.CODIGO), isInst);
+        const codStr = String(a.CODIGO);
+        const st = snap.getItemStatus(codStr, isInst);
         if (status !== 'all' && st !== status) continue;
+        const isPhysLoc = st === 'found' || st === 'divergent';
+        if (!matchesJustifFilter(justifFilter, codStr, isPhysLoc, snap)) continue;
 
         rows.push({
           plaqueta: a.PLAQUETA || '',
           bem: a.BEM || '',
           setor: sec,
           localidade: a.LOCALIDADE || '',
-          codigoMv: String(a.CODIGO || ''),
+          codigoMv: codStr,
           statusKey: st,
           statusLabel: OFFICIAL_STATUS_LABELS[st] || 'Pendente',
           categoria: isInst ? 'Instrumental' : 'Regular',
@@ -2067,7 +2340,8 @@ const DashboardExporter = (() => {
       for (const a of snap.sesaOnly || []) {
         const sec = a.SETOR || 'BASE SESA';
         if (sector && sec !== sector) continue;
-        const isFound = snap.isSesaOnlyFound(a.CODIGO);
+        const codStr = String(a.CODIGO);
+        const isFound = snap.isSesaOnlyFound(codStr);
 
         if (sesa === 'all') {
           if (!isFound) continue;
@@ -2077,6 +2351,7 @@ const DashboardExporter = (() => {
           if (status === 'pending' && isFound) continue;
           if (status === 'divergent' || status === 'missing') continue;
         }
+        if (!matchesJustifFilter(justifFilter, codStr, isFound, snap)) continue;
 
         const isPat = a.SESA_STATUS === 'P';
         rows.push({
@@ -2084,7 +2359,7 @@ const DashboardExporter = (() => {
           bem: a.BEM || '',
           setor: sec,
           localidade: a.LOCALIDADE || 'BASE_SESA',
-          codigoMv: String(a.CODIGO || ''),
+          codigoMv: codStr,
           statusKey: isFound ? 'sesa_only' : 'sesa_only_pend',
           statusLabel: isFound ? 'Localizado (Só na SESA)' : 'Pendente (Só na SESA)',
           categoria: 'Só na SESA',
@@ -2193,6 +2468,15 @@ const DashboardExporter = (() => {
       };
       if (sesaMap[filters?.sesa]) parts.push(sesaMap[filters.sesa]);
       if (filters?.includeInst && filters?.sesa !== 'sesa_only') parts.push('INST');
+      const jMap = {
+        sem_justif: 'SEM_JUSTIF',
+        ja_justif: 'JUSTIFICADOS',
+        pendente_analise: 'JUSTIF_PENDENTE',
+        aceita: 'JUSTIF_ACEITA',
+        devolvida: 'JUSTIF_DEVOLVIDA',
+        loc_after: 'LOC_APOS_JUSTIF'
+      };
+      if (jMap[filters?.justif]) parts.push(jMap[filters.justif]);
     }
     const pad = (n) => String(n).padStart(2, '0');
     const ts = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}`;
@@ -2217,14 +2501,21 @@ const DashboardExporter = (() => {
     };
     const stText = stLabels[filters?.status] || 'itens';
     const basePart = `${invId} · ${secLabel} · ${summary.count.toLocaleString('pt-BR')} ${stText}`;
-    if (filters?.status === 'notag') return basePart;
-    if (summary.extravioRows > 0) {
-      return `${basePart} (${summary.extravioUnique.toLocaleString('pt-BR')} Extravio 897130201 · ${formatMoneyBr(summary.extravioValorBruto)})`;
+    let out = basePart;
+    if (filters?.status !== 'notag') {
+      if (summary.extravioRows > 0) {
+        out = `${basePart} (${summary.extravioUnique.toLocaleString('pt-BR')} Extravio 897130201 · ${formatMoneyBr(summary.extravioValorBruto)})`;
+      } else if (summary.totalValorBruto > 0) {
+        out = `${basePart} (Valor SESA: ${formatMoneyBr(summary.totalValorBruto)})`;
+      }
+      if (typeof SessionManager !== 'undefined' && typeof SessionManager.getKnownJustifCode === 'function') {
+        const knownCode = SessionManager.getKnownJustifCode(snap?.inventory?.inventarioId || '');
+        if (knownCode) {
+          out += `\nJustificar pendências: ${buildJustifDeepLink(knownCode, filters?.sector || '')}`;
+        }
+      }
     }
-    if (summary.totalValorBruto > 0) {
-      return `${basePart} (Valor SESA: ${formatMoneyBr(summary.totalValorBruto)})`;
-    }
-    return basePart;
+    return out;
   }
 
   function getAvailableSectors(snap, filters) {
@@ -2248,6 +2539,7 @@ const DashboardExporter = (() => {
       status: $('expStatus')?.value || 'all',
       sesa: $('expSesa')?.value || 'all',
       sort: $('expSort')?.value || 'locality',
+      justif: $('expJustif')?.value || 'all',
       includeInst: Boolean($('expIncludeInst')?.checked)
     };
   }
@@ -2287,6 +2579,11 @@ const DashboardExporter = (() => {
     const disableInst = isNoTag || isSesaOnly;
     if (instEl) instEl.disabled = disableInst;
     if (instWrap) instWrap.classList.toggle('exp-field-disabled', disableInst);
+
+    const justifEl = $('expJustif');
+    const justifWrap = $('expJustifWrap');
+    if (justifEl) justifEl.disabled = isNoTag;
+    if (justifWrap) justifWrap.classList.toggle('exp-field-disabled', isNoTag);
   }
 
   function syncPresetButtons(filters) {
@@ -2390,6 +2687,9 @@ const DashboardExporter = (() => {
     }
 
     noticeMsg = '';
+    if (typeof JustificationManager !== 'undefined' && typeof JustificationManager.registerExportColumns === 'function') {
+      JustificationManager.registerExportColumns();
+    }
     const initialStatus = (snap.statusFilter === 'pending' || snap.statusFilter === 'missing' || snap.statusFilter === 'notag')
       ? snap.statusFilter
       : 'all';
@@ -2399,6 +2699,7 @@ const DashboardExporter = (() => {
     $('expStatus').value = initialStatus;
     $('expSesa').value = initialSesa;
     $('expSort').value = 'locality';
+    if ($('expJustif')) $('expJustif').value = 'all';
     $('expIncludeInst').checked = initialInst;
 
     const initialFilters = {
@@ -2406,12 +2707,18 @@ const DashboardExporter = (() => {
       status: initialStatus,
       sesa: initialSesa,
       sort: 'locality',
+      justif: 'all',
       includeInst: initialInst
     };
     populateSectorSelect(snap, initialFilters, snap.selectedSector || '');
     modalOpen = true;
     $('dashExportModal').classList.remove('hidden');
     updatePreview();
+    if (typeof DashboardRenderer.ensureJustifDetails === 'function') {
+      DashboardRenderer.ensureJustifDetails(true)
+        .then((ok) => { if (ok && modalOpen) updatePreview(); })
+        .catch(() => {});
+    }
   }
 
   function closeModal() {
@@ -2480,6 +2787,9 @@ const DashboardExporter = (() => {
 
   function handleDownload() {
     if (isLoadingInst || isDownloading) return;
+    if (typeof JustificationManager !== 'undefined' && typeof JustificationManager.registerExportColumns === 'function') {
+      JustificationManager.registerExportColumns();
+    }
     const snap = DashboardRenderer.getExportSnapshot();
     if (!snap.ready) return;
     const filters = readFilters();
@@ -2546,6 +2856,7 @@ const DashboardExporter = (() => {
     $('expStatus').onchange = () => onScopeOrFilterChange(true);
     $('expSesa').onchange = () => onScopeOrFilterChange(true);
     $('expSort').onchange = () => onScopeOrFilterChange(false);
+    if ($('expJustif')) $('expJustif').onchange = () => onScopeOrFilterChange(false);
     $('expIncludeInst').onchange = (e) => onIncludeInstChange(Boolean(e.target.checked));
     $('btnExpDownloadCsv').onclick = handleDownload;
     $('btnExpCopySummary').onclick = handleCopySummary;
@@ -2576,6 +2887,8 @@ const DashboardExporter = (() => {
 const SessionManager = (() => {
   let state = loadState();
   let pendingAuth = null; // { authToken, manager, inventories }
+  let justifCodesByInv = state?.justifCodes && typeof state.justifCodes === 'object' ? { ...state.justifCodes } : {};
+  let knownInventories = [];
   let currentView = 'portal';
   let checkTimer = null;
   let dashPollTimer = null;
@@ -2614,11 +2927,111 @@ const SessionManager = (() => {
   }
 
   function openSubPanel(panelId) {
-    ['managerPanel', 'joinPanel', 'watchPanel'].forEach((id) => {
+    ['managerPanel', 'joinPanel', 'watchPanel', 'justifJoinPanel'].forEach((id) => {
       const el = $(id);
+      if (!el) return;
       if (id === panelId) el.classList.toggle('hidden');
       else el.classList.add('hidden');
     });
+  }
+
+  function populateMgrJustifInvSelect() {
+    const sel = $('mgrJustifInvSelect');
+    if (!sel) return;
+    const prev = sel.value;
+    const seen = new Set();
+    const list = [];
+    for (const inv of knownInventories) {
+      const id = String(inv?.inventarioId || '').trim().toUpperCase();
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        list.push(id);
+      }
+    }
+    const activeId = getInventarioId();
+    if (activeId && !seen.has(activeId)) {
+      seen.add(activeId);
+      list.unshift(activeId);
+    }
+    for (const id of Object.keys(justifCodesByInv || {})) {
+      const up = String(id || '').trim().toUpperCase();
+      if (up && !seen.has(up)) {
+        seen.add(up);
+        list.push(up);
+      }
+    }
+    sel.innerHTML = '';
+    if (!list.length) {
+      const opt = document.createElement('option');
+      opt.value = '';
+      opt.textContent = 'Nenhum inventário encontrado';
+      sel.append(opt);
+      return;
+    }
+    for (const id of list) {
+      const opt = document.createElement('option');
+      opt.value = id;
+      opt.textContent = id;
+      sel.append(opt);
+    }
+    if (prev && list.includes(prev)) sel.value = prev;
+    else if (activeId && list.includes(activeId)) sel.value = activeId;
+    else sel.value = list[0];
+  }
+
+  function renderManagerJustifBox() {
+    const box = $('managerJustifBox');
+    if (!box) return;
+    const canManage = isManager() || Boolean(pendingAuth);
+    if (!canManage) {
+      box.classList.add('hidden');
+      return;
+    }
+    box.classList.remove('hidden');
+    populateMgrJustifInvSelect();
+
+    const invId = String($('mgrJustifInvSelect')?.value || getInventarioId() || '').trim().toUpperCase();
+    const cfg = invId ? (justifCodesByInv?.[invId] || null) : null;
+    const pill = $('mgrJustifStatusPill');
+    const activeBox = $('mgrJustifActiveState');
+    const inactiveBox = $('mgrJustifInactiveState');
+
+    if (cfg && cfg.status === 'ABERTA' && cfg.justifCode) {
+      if (pill) {
+        pill.textContent = 'Aberta';
+        pill.className = 'pill ok';
+      }
+      if (activeBox) activeBox.classList.remove('hidden');
+      if (inactiveBox) inactiveBox.classList.add('hidden');
+      if ($('mgrJustifCodeValue')) $('mgrJustifCodeValue').textContent = cfg.justifCode;
+      if ($('mgrJustifMeta')) {
+        $('mgrJustifMeta').textContent = `Aberta por ${cfg.openedByName || '—'} em ${cfg.openedAt || '—'}`;
+      }
+    } else {
+      if (pill) {
+        pill.textContent = cfg?.status === 'ENCERRADA' ? 'Encerrada' : 'Inativa';
+        pill.className = cfg?.status === 'ENCERRADA' ? 'pill warn' : 'pill';
+      }
+      if (activeBox) activeBox.classList.add('hidden');
+      if (inactiveBox) inactiveBox.classList.remove('hidden');
+      if ($('mgrJustifClosedMeta')) {
+        $('mgrJustifClosedMeta').textContent = cfg?.status === 'ENCERRADA'
+          ? `Último código (${cfg.justifCode || '—'}) encerrado por ${cfg.closedByName || '—'} em ${cfg.closedAt || '—'}.`
+          : 'Nenhum código de justificativas aberto para este inventário.';
+      }
+    }
+    if ($('btnMgrOpenJustif')) $('btnMgrOpenJustif').disabled = !invId;
+  }
+
+  function getKnownJustifCode(invId) {
+    if (!isManager() && !pendingAuth) return '';
+    const target = String(invId || getInventarioId() || '').trim().toUpperCase();
+    if (!target) return '';
+    const cfg = justifCodesByInv?.[target];
+    if (cfg && cfg.status === 'ABERTA' && cfg.justifCode) {
+      return normalizeJustifCodeClient(cfg.justifCode);
+    }
+    return '';
   }
 
   function syncSessionUI() {
@@ -2665,6 +3078,7 @@ const SessionManager = (() => {
     } else {
       dashCollect.classList.add('hidden');
     }
+    renderManagerJustifBox();
   }
 
   async function updateOfflineRescueBox() {
@@ -2704,10 +3118,15 @@ const SessionManager = (() => {
       DashboardRenderer.exitTvMode();
       if (typeof DashboardExporter !== 'undefined') DashboardExporter.closeModal();
     }
+    if (view !== 'justif' && typeof JustificationManager !== 'undefined' && typeof JustificationManager.closeModal === 'function') {
+      JustificationManager.closeModal();
+    }
     document.body.classList.toggle('dash-wide', view === 'dashboard');
+    document.body.classList.toggle('justif-wide', view === 'justif');
     $('portalView').classList.toggle('hidden', view !== 'portal');
     $('collectorView').classList.toggle('hidden', view !== 'collector');
     $('dashboardView').classList.toggle('hidden', view !== 'dashboard');
+    if ($('justifView')) $('justifView').classList.toggle('hidden', view !== 'justif');
 
     if (view === 'collector') GpsService.warmUp();
     if (view === 'portal') updateOfflineRescueBox().catch(() => {});
@@ -2773,6 +3192,8 @@ const SessionManager = (() => {
       }
       $('mgrPassword').value = '';
       $('managerPanel').classList.remove('hidden');
+      justifCodesByInv = data.justifCodes && typeof data.justifCodes === 'object' ? { ...data.justifCodes } : {};
+      knownInventories = Array.isArray(data.inventories) ? data.inventories : [];
 
       if (data.activeSession && data.activeSession.sessionCode) {
         pendingAuth = null;
@@ -2783,7 +3204,8 @@ const SessionManager = (() => {
           managerName: data.activeSession.managerName,
           managerEmail: data.activeSession.managerEmail,
           managerToken: data.activeSession.managerToken,
-          startedAt: data.activeSession.startedAt
+          startedAt: data.activeSession.startedAt,
+          justifCodes: justifCodesByInv
         });
         toast(`Sessão já estava ativa (${data.activeSession.sessionCode}) e foi vinculada ao seu acesso.`);
         return;
@@ -2819,6 +3241,9 @@ const SessionManager = (() => {
         return;
       }
       pendingAuth = null;
+      if (data.inventarioId && !knownInventories.some((x) => x.inventarioId === data.inventarioId)) {
+        knownInventories.unshift({ inventarioId: data.inventarioId });
+      }
       saveState({
         role: 'manager',
         inventarioId: data.inventarioId || '',
@@ -2826,7 +3251,8 @@ const SessionManager = (() => {
         managerName: data.managerName,
         managerEmail: data.managerEmail,
         managerToken: data.managerToken,
-        startedAt: data.startedAt
+        startedAt: data.startedAt,
+        justifCodes: justifCodesByInv
       });
       if (data.alreadyActive) {
         toast(`Sessão já estava ativa (${data.sessionCode}) e foi vinculada.`);
@@ -2843,7 +3269,122 @@ const SessionManager = (() => {
 
   function logoutPendingAuth() {
     pendingAuth = null;
+    justifCodesByInv = {};
+    knownInventories = [];
     syncSessionUI();
+  }
+
+  async function openJustifCode() {
+    if (!isManager() && !pendingAuth) return;
+    if (!navigator.onLine) return toast('Conecte-se à internet para gerar o código de justificativas.');
+    const invId = String($('mgrJustifInvSelect')?.value || getInventarioId() || '').trim().toUpperCase();
+    if (!invId) return toast('Selecione um inventário primeiro.');
+
+    const btn = $('btnMgrOpenJustif');
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = 'Gerando código...';
+    }
+    try {
+      const data = await postApi('openJustifCode', {
+        inventarioId: invId,
+        managerToken: state?.managerToken || '',
+        authToken: pendingAuth?.authToken || ''
+      });
+      if (!data.ok) {
+        toast(data.error || 'Não foi possível gerar o código de justificativas.', 4500);
+        return;
+      }
+      justifCodesByInv = data.justifCodes && typeof data.justifCodes === 'object' ? { ...data.justifCodes } : justifCodesByInv;
+      if (isManager() && state) {
+        saveState({ ...state, justifCodes: justifCodesByInv });
+      } else {
+        renderManagerJustifBox();
+      }
+      const code = data.justifConfig?.justifCode || '';
+      toast(data.alreadyOpen ? `Código de justificativas já aberto: ${code}` : `Código de justificativas aberto: ${code}`);
+    } catch (err) {
+      toast(`Erro ao abrir justificativas: ${err?.message || 'falha de rede'}`, 4500);
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = '📝 Gerar / Abrir Código de Justificativas';
+      }
+    }
+  }
+
+  async function closeJustifCode() {
+    if (!isManager() && !pendingAuth) return;
+    if (!navigator.onLine) return toast('Conecte-se à internet para encerrar as justificativas.');
+    const invId = String($('mgrJustifInvSelect')?.value || getInventarioId() || '').trim().toUpperCase();
+    if (!invId) return;
+    if (!confirm(`Confirma encerrar o envio de justificativas do inventário ${invId}? Os gestores passarão a visualizar apenas em modo consulta.`)) return;
+
+    const btn = $('btnMgrCloseJustif');
+    if (btn) btn.disabled = true;
+    try {
+      const data = await postApi('closeJustifCode', {
+        inventarioId: invId,
+        managerToken: state?.managerToken || '',
+        authToken: pendingAuth?.authToken || ''
+      });
+      if (!data.ok) {
+        toast(data.error || 'Não foi possível encerrar as justificativas.', 4500);
+        return;
+      }
+      justifCodesByInv = data.justifCodes && typeof data.justifCodes === 'object' ? { ...data.justifCodes } : justifCodesByInv;
+      if (isManager() && state) {
+        saveState({ ...state, justifCodes: justifCodesByInv });
+      } else {
+        renderManagerJustifBox();
+      }
+      toast(`Justificativas de ${invId} encerradas.`);
+    } catch (err) {
+      toast(`Erro ao encerrar justificativas: ${err?.message || 'falha de rede'}`, 4500);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  function getMgrSelectedJustifLink() {
+    const invId = String($('mgrJustifInvSelect')?.value || getInventarioId() || '').trim().toUpperCase();
+    const cfg = invId ? justifCodesByInv?.[invId] : null;
+    if (!cfg || !cfg.justifCode) return { code: '', invId, sector: '', url: '' };
+    const sector = String($('mgrJustifWaSector')?.value || '').trim();
+    return {
+      code: cfg.justifCode,
+      invId,
+      sector,
+      url: buildJustifDeepLink(cfg.justifCode, sector)
+    };
+  }
+
+  function copyManagerJustifCode() {
+    const { code } = getMgrSelectedJustifLink();
+    if (!code) return;
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      navigator.clipboard.writeText(code).then(() => toast(`Código ${code} copiado!`)).catch(() => prompt('Copie o código de justificativas:', code));
+    } else {
+      prompt('Copie o código de justificativas:', code);
+    }
+  }
+
+  function copyManagerJustifLink() {
+    const { url } = getMgrSelectedJustifLink();
+    if (!url) return;
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      navigator.clipboard.writeText(url).then(() => toast('Link de justificativas copiado!')).catch(() => prompt('Copie o link:', url));
+    } else {
+      prompt('Copie o link:', url);
+    }
+  }
+
+  function shareManagerJustifWhatsApp() {
+    const { code, invId, sector, url } = getMgrSelectedJustifLink();
+    if (!code || !url) return;
+    const secLine = sector ? `Setor: *${sector}*\n` : '';
+    const text = `Fase de Justificativas aberta (${invId})!\n${secLine}Código: *${code}*\nAcesse pelo link: ${url}`;
+    window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, '_blank', 'noopener');
   }
 
   async function endSession() {
@@ -3037,11 +3578,28 @@ const SessionManager = (() => {
     try {
       const params = new URLSearchParams(location.search);
       const qSess = (params.get('session') || '').trim().toUpperCase();
+      const qJustif = normalizeJustifCodeClient(params.get('justif') || '');
+      const qSetor = String(params.get('setor') || '').trim();
+
       if (qSess) {
         $('joinCode').value = qSess;
         $('watchCode').value = qSess;
       }
-      if (state && (state.sessionCode || state.queryCode)) {
+
+      if (qJustif) {
+        if ($('justifJoinCode')) $('justifJoinCode').value = qJustif;
+        if (typeof JustificationManager !== 'undefined') {
+          JustificationManager.setPendingDeepLinkSector(qSetor);
+        }
+        if ($('justifDeepLinkHint')) {
+          $('justifDeepLinkHint').textContent = qSetor
+            ? `Acesso direto para o setor "${qSetor}". Informe ou confirme seu nome e cargo para entrar.`
+            : 'Código de justificativas preenchido pelo link. Informe seu nome e cargo para entrar.';
+          $('justifDeepLinkHint').classList.remove('hidden');
+        }
+        showView('portal');
+        openSubPanel('justifJoinPanel');
+      } else if (state && (state.sessionCode || state.queryCode)) {
         if (state.role === 'viewer') {
           showView('dashboard');
           loadDashboard({ queryCode: state.queryCode || state.inventarioId || state.sessionCode });
@@ -3080,7 +3638,1090 @@ const SessionManager = (() => {
     leaveSessionLocally,
     copyCode,
     shareWhatsApp,
+    renderManagerJustifBox,
+    openJustifCode,
+    closeJustifCode,
+    copyManagerJustifCode,
+    copyManagerJustifLink,
+    shareManagerJustifWhatsApp,
+    getKnownJustifCode,
     getCurrentView: () => currentView
+  };
+})();
+
+// ============================================================================
+// Módulo Dedicado de Justificativas de Pendências (Ciclo E)
+// ============================================================================
+const JustificationManager = (() => {
+  let justifCode = '';
+  let inventarioId = '';
+  let justifStatus = 'INATIVA';
+  let readOnly = true;
+  let openedAt = '';
+  let closedAt = '';
+  let profile = loadProfile();
+
+  let selectedSector = '';
+  let scope = 'regular'; // regular | inst | sesa_only | all
+  let sesaFilter = 'all'; // all | C | P | N
+  let statusFilter = 'all'; // all | sem_justif | ja_justif | pendente_analise | aceita | devolvida
+  let sortMode = 'priority'; // priority | value_desc | locality
+  let searchQuery = '';
+  let visibleLimit = JUSTIF_PAGE_SIZE;
+
+  const selectedCodes = new Set();
+  let filteredCache = [];
+  let modalOpen = false;
+  let modalTargets = [];
+  let isSubmitting = false;
+  let isLoadingInstScope = false;
+  let pendingDeepLinkSector = '';
+  let exportColumnsRegistered = false;
+  let initialized = false;
+
+  function loadProfile() {
+    try {
+      const raw = localStorage.getItem(JUSTIF_PROFILE_KEY);
+      if (!raw) return { nome: '', contato: '' };
+      const parsed = JSON.parse(raw);
+      return {
+        nome: String(parsed?.nome || '').trim(),
+        contato: String(parsed?.contato || '').trim()
+      };
+    } catch {
+      return { nome: '', contato: '' };
+    }
+  }
+
+  function saveProfile(nome, contato) {
+    profile = {
+      nome: String(nome || '').trim(),
+      contato: String(contato || '').trim()
+    };
+    try {
+      localStorage.setItem(JUSTIF_PROFILE_KEY, JSON.stringify(profile));
+    } catch {}
+    syncProfileInputs();
+  }
+
+  function saveJustifSession(code, invId) {
+    try {
+      localStorage.setItem(JUSTIF_SESSION_KEY, JSON.stringify({
+        justifCode: normalizeJustifCodeClient(code),
+        inventarioId: String(invId || '').trim().toUpperCase()
+      }));
+    } catch {}
+  }
+
+  function loadJustifSession() {
+    try {
+      const raw = localStorage.getItem(JUSTIF_SESSION_KEY);
+      return raw ? JSON.parse(raw) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function syncProfileInputs() {
+    if ($('justifRespName') && !$('justifRespName').value && profile.nome) {
+      $('justifRespName').value = profile.nome;
+    }
+    if ($('justifRespContact') && !$('justifRespContact').value && profile.contato) {
+      $('justifRespContact').value = profile.contato;
+    }
+    const savedSess = loadJustifSession();
+    if ($('justifJoinCode') && !$('justifJoinCode').value && savedSess?.justifCode) {
+      $('justifJoinCode').value = savedSess.justifCode;
+    }
+  }
+
+  function setPendingDeepLinkSector(sec) {
+    pendingDeepLinkSector = String(sec || '').trim();
+  }
+
+  function getExportJustifValues(row, ctx) {
+    if (!row || row.statusKey === 'notag') return null;
+    const snap = ctx?.snapshot;
+    if (!snap) return null;
+    const cod = String(row.codigoMv || '').trim();
+    const isPhysLoc = row.statusKey === 'found' || row.statusKey === 'divergent' || row.statusKey === 'sesa_only';
+    const detail = typeof snap.getJustifDetail === 'function' ? snap.getJustifDetail(cod) : null;
+    const cat = typeof snap.getJustifCategoryForRow === 'function'
+      ? snap.getJustifCategoryForRow(cod, isPhysLoc)
+      : 'sem_justif';
+
+    if (!detail && cat === 'sem_justif') return null;
+
+    const ctrlStatus = detail
+      ? detail.statusControladoria
+      : (cat === 'aceita' ? 'Aceita' : (cat === 'devolvida' ? 'Devolvida' : 'Pendente análise'));
+    const situacao = isPhysLoc
+      ? 'Localizado após justificativa'
+      : `Justificado — ${ctrlStatus}`;
+
+    if (!detail) {
+      return {
+        situacao,
+        motivo: '',
+        docRef: '',
+        detalhamento: '',
+        responsavel: '',
+        dataHora: '',
+        statusCtrl: ctrlStatus,
+        obsCtrl: ''
+      };
+    }
+
+    const resp = detail.responsavelContato
+      ? `${detail.responsavelNome} (${detail.responsavelContato})`
+      : detail.responsavelNome;
+
+    return {
+      situacao,
+      motivo: detail.motivoPadrao || '',
+      docRef: detail.docReferencia || '',
+      detalhamento: detail.detalhamento || '',
+      responsavel: resp || '',
+      dataHora: detail.dataHoraServidor || '',
+      statusCtrl: detail.statusControladoria || ctrlStatus,
+      obsCtrl: detail.obsControladoria || ''
+    };
+  }
+
+  function registerExportColumns() {
+    if (exportColumnsRegistered || typeof DashboardExporter === 'undefined') return;
+    exportColumnsRegistered = true;
+    DashboardExporter.registerColumns([
+      { id: 'justif_situacao', header: 'JUSTIF_SITUACAO', type: 'text', getValue: (r, ctx) => getExportJustifValues(r, ctx)?.situacao || '' },
+      { id: 'justif_motivo', header: 'JUSTIF_MOTIVO', type: 'text', getValue: (r, ctx) => getExportJustifValues(r, ctx)?.motivo || '' },
+      { id: 'justif_doc_ref', header: 'JUSTIF_DOC_REFERENCIA', type: 'excel_text', getValue: (r, ctx) => getExportJustifValues(r, ctx)?.docRef || '' },
+      { id: 'justif_detalhamento', header: 'JUSTIF_DETALHAMENTO', type: 'text', getValue: (r, ctx) => getExportJustifValues(r, ctx)?.detalhamento || '' },
+      { id: 'justif_responsavel', header: 'JUSTIF_RESPONSAVEL', type: 'text', getValue: (r, ctx) => getExportJustifValues(r, ctx)?.responsavel || '' },
+      { id: 'justif_data_hora', header: 'JUSTIF_DATA_HORA', type: 'text', getValue: (r, ctx) => getExportJustifValues(r, ctx)?.dataHora || '' },
+      { id: 'justif_status_ctrl', header: 'JUSTIF_STATUS_CONTROLADORIA', type: 'text', getValue: (r, ctx) => getExportJustifValues(r, ctx)?.statusCtrl || '' },
+      { id: 'justif_obs_ctrl', header: 'JUSTIF_OBS_CONTROLADORIA', type: 'text', getValue: (r, ctx) => getExportJustifValues(r, ctx)?.obsCtrl || '' }
+    ]);
+  }
+
+  function applyPendingSectorIfPossible() {
+    if (!pendingDeepLinkSector) return;
+    const secSel = $('justifSector');
+    if (!secSel) return;
+    const opts = [...secSel.options].map((o) => o.value);
+    const exact = opts.find((v) => v === pendingDeepLinkSector) ||
+      opts.find((v) => normalizeSearchText(v) === normalizeSearchText(pendingDeepLinkSector));
+    if (exact) {
+      selectedSector = exact;
+      secSel.value = exact;
+      pendingDeepLinkSector = '';
+    }
+  }
+
+  function populateSectorDropdown() {
+    const sel = $('justifSector');
+    if (!sel) return;
+    const snap = DashboardRenderer.getExportSnapshot();
+    const set = new Set();
+    if (scope === 'regular' || scope === 'all') {
+      for (const a of (snap.catalogSorted || BASE)) set.add(a.SETOR || 'SEM SETOR');
+    }
+    if (scope === 'inst' || scope === 'all') {
+      for (const a of (snap.instSorted || INST_BASE)) set.add(a.SETOR || 'SEM SETOR');
+    }
+    if (scope === 'sesa_only' || scope === 'all') {
+      for (const a of (snap.sesaOnly || SESA_ONLY)) set.add(a.SETOR || 'BASE SESA');
+    }
+    const list = [...set].sort((a, b) => a.localeCompare(b, 'pt-BR'));
+    const cur = selectedSector;
+    sel.innerHTML = '<option value="">Todos os setores</option>';
+    for (const s of list) {
+      const opt = document.createElement('option');
+      opt.value = s;
+      opt.textContent = s;
+      sel.append(opt);
+    }
+    if (pendingDeepLinkSector) {
+      applyPendingSectorIfPossible();
+    } else if (cur && list.includes(cur)) {
+      sel.value = cur;
+    } else {
+      selectedSector = '';
+      sel.value = '';
+    }
+  }
+
+  function buildEligibleItems() {
+    const snap = DashboardRenderer.getExportSnapshot();
+    if (!snap.ready) return [];
+    const list = [];
+
+    const pushOfficial = (arr, isInst) => {
+      for (const a of arr) {
+        const codStr = String(a.CODIGO);
+        const st = snap.getItemStatus(codStr, isInst);
+        if (st !== 'pending' && st !== 'missing') continue;
+        const detail = snap.getJustifDetail ? snap.getJustifDetail(codStr) : null;
+        const ctrlStatus = detail ? normalizeJustifCtrlStatusClient(detail.statusControladoria) : '';
+        const isAccepted = ctrlStatus === 'Aceita';
+        const isReturned = ctrlStatus === 'Devolvida';
+        const isJustified = Boolean(detail);
+        list.push({
+          codigo: codStr,
+          plaqueta: a.PLAQUETA || '',
+          bem: a.BEM || '',
+          categoria: isInst ? 'Instrumental' : 'Regular',
+          setor: a.SETOR || 'SEM SETOR',
+          localidade: a.LOCALIDADE || '',
+          sesaStatus: a.SESA_STATUS || 'N',
+          sesaStatusLabel: a.SESA_STATUS === 'C' ? 'Extravio 897130201' : (a.SESA_STATUS === 'P' ? 'Patrimonial' : 'Só no MV'),
+          sesaPat: snap.resolveSesaPatNumber(a),
+          valorBruto: Number(a.VALOR_BRUTO || 0) || 0,
+          invStatus: st === 'missing' ? 'Não localizado' : 'Pendente',
+          detail,
+          ctrlStatus,
+          isAccepted,
+          isReturned,
+          isJustified,
+          _q: a._q || normalizeSearchText(`${a.PLAQUETA}\0${codStr}\0${a.BEM}`),
+          _qBem: normalizeSearchText(a.BEM || '')
+        });
+      }
+    };
+
+    if (scope === 'regular' || scope === 'all') {
+      pushOfficial(snap.catalogSorted || [], false);
+    }
+    if ((scope === 'inst' || scope === 'all') && instLoaded) {
+      pushOfficial(snap.instSorted || [], true);
+    }
+    if (scope === 'sesa_only' || scope === 'all') {
+      for (const a of (snap.sesaOnly || [])) {
+        const codStr = String(a.CODIGO);
+        if (snap.isSesaOnlyFound(codStr)) continue;
+        const detail = snap.getJustifDetail ? snap.getJustifDetail(codStr) : null;
+        const ctrlStatus = detail ? normalizeJustifCtrlStatusClient(detail.statusControladoria) : '';
+        const isAccepted = ctrlStatus === 'Aceita';
+        const isReturned = ctrlStatus === 'Devolvida';
+        const isJustified = Boolean(detail);
+        const isPat = a.SESA_STATUS === 'P';
+        list.push({
+          codigo: codStr,
+          plaqueta: a.PLAQUETA || '',
+          bem: a.BEM || '',
+          categoria: 'Só na SESA',
+          setor: a.SETOR || 'BASE SESA',
+          localidade: a.LOCALIDADE || 'BASE_SESA',
+          sesaStatus: isPat ? 'P' : 'C',
+          sesaStatusLabel: isPat ? 'Só na SESA - Patrimonial' : 'Só na SESA - Extravio 897130201',
+          sesaPat: snap.resolveSesaPatNumber(a),
+          valorBruto: Number(a.VALOR_BRUTO || 0) || 0,
+          invStatus: 'Pendente (Só na SESA)',
+          detail,
+          ctrlStatus,
+          isAccepted,
+          isReturned,
+          isJustified,
+          _q: a._q || normalizeSearchText(`${a.PLAQUETA}\0${codStr}\0${a.BEM}`),
+          _qBem: normalizeSearchText(a.BEM || '')
+        });
+      }
+    }
+
+    return list;
+  }
+
+  function getPriorityRank(it) {
+    if (it.isReturned) return 0;
+    if (!it.isJustified && it.sesaStatus === 'C') return 1;
+    if (!it.isJustified) return 2;
+    if (!it.isAccepted) return 3;
+    return 4;
+  }
+
+  function applyFiltersAndSort(items) {
+    const rawQ = String(searchQuery || '').trim();
+    const normQ = normalizeSearchText(rawQ);
+    const digQ = rawQ.replace(/\D/g, '');
+    const no11Q = digQ.startsWith('11') && digQ.length > 4 ? digQ.slice(2) : '';
+
+    const filtered = items.filter((it) => {
+      if (selectedSector && it.setor !== selectedSector) return false;
+      if (sesaFilter !== 'all' && it.sesaStatus !== sesaFilter) return false;
+      if (statusFilter === 'sem_justif' && it.isJustified) return false;
+      if (statusFilter === 'ja_justif' && !it.isJustified) return false;
+      if (statusFilter === 'pendente_analise' && (!it.isJustified || it.ctrlStatus !== 'Pendente análise')) return false;
+      if (statusFilter === 'aceita' && !it.isAccepted) return false;
+      if (statusFilter === 'devolvida' && !it.isReturned) return false;
+      if (normQ) {
+        const hitText = it._q.includes(normQ) || (no11Q && it.plaqueta.includes(no11Q));
+        if (!hitText) return false;
+      }
+      return true;
+    });
+
+    filtered.sort((a, b) => {
+      if (sortMode === 'priority') {
+        const rCmp = getPriorityRank(a) - getPriorityRank(b);
+        if (rCmp !== 0) return rCmp;
+        const vCmp = (b.valorBruto || 0) - (a.valorBruto || 0);
+        if (vCmp !== 0) return vCmp;
+      } else if (sortMode === 'value_desc') {
+        const vCmp = (b.valorBruto || 0) - (a.valorBruto || 0);
+        if (vCmp !== 0) return vCmp;
+      }
+      const sCmp = a.setor.localeCompare(b.setor, 'pt-BR');
+      if (sCmp !== 0) return sCmp;
+      const lCmp = a.localidade.localeCompare(b.localidade, 'pt-BR');
+      if (lCmp !== 0) return lCmp;
+      return a.plaqueta.localeCompare(b.plaqueta, 'pt-BR');
+    });
+
+    return filtered;
+  }
+
+  function syncTopAndBanners(allInScope) {
+    if ($('justifInvPill')) $('justifInvPill').textContent = inventarioId || '—';
+    const winBadge = $('justifWindowBadge');
+    if (winBadge) {
+      winBadge.textContent = readOnly ? '🔒 Somente consulta (Encerrada)' : '🟢 Janela Aberta';
+      winBadge.className = readOnly ? 'pill warn' : 'pill ok';
+    }
+    if ($('justifProfilePill')) {
+      $('justifProfilePill').textContent = profile.nome
+        ? `${profile.nome}${profile.contato ? ` · ${profile.contato}` : ''}`
+        : 'Gestor';
+    }
+
+    const roBanner = $('justifReadOnlyBanner');
+    if (roBanner) {
+      if (readOnly) {
+        roBanner.textContent = `O envio de justificativas para ${inventarioId || 'este inventário'} foi encerrado pela Controladoria${closedAt ? ` em ${closedAt}` : ''}. Novos envios e edições estão bloqueados (modo consulta).`;
+        roBanner.classList.remove('hidden');
+      } else {
+        roBanner.classList.add('hidden');
+      }
+    }
+
+    const retItems = allInScope.filter((it) => it.isReturned && (!selectedSector || it.setor === selectedSector));
+    const retBanner = $('justifReturnedBanner');
+    if (retBanner) {
+      if (retItems.length > 0 && !readOnly) {
+        if ($('justifReturnedText')) {
+          $('justifReturnedText').textContent = `Atenção: há ${retItems.length} item(ns) com justificativa devolvida pela Controladoria aguardando correção.`;
+        }
+        retBanner.classList.remove('hidden');
+      } else {
+        retBanner.classList.add('hidden');
+      }
+    }
+
+    const extPend = filteredCache.filter((it) => it.sesaStatus === 'C' && !it.isJustified);
+    const extBanner = $('justifExtravioBanner');
+    if (extBanner) {
+      if (extPend.length > 0) {
+        const extVal = extPend.reduce((acc, it) => acc + (Number(it.valorBruto || 0) || 0), 0);
+        extBanner.textContent = `Prioridade SESA (Extravio 897130201): ${extPend.length.toLocaleString('pt-BR')} item(ns) sem justificativa neste filtro (${formatBrl(extVal) || 'R$ 0,00'}).`;
+        extBanner.classList.remove('hidden');
+      } else {
+        extBanner.classList.add('hidden');
+      }
+    }
+  }
+
+  function syncBatchBar() {
+    const bar = $('justifBatchBar');
+    if (!bar) return;
+    if (readOnly) {
+      bar.classList.add('hidden');
+      return;
+    }
+    const eligibleIds = new Set(filteredCache.filter((it) => !it.isAccepted).map((it) => it.codigo));
+    for (const c of [...selectedCodes]) {
+      if (!eligibleIds.has(c)) selectedCodes.delete(c);
+    }
+    if (filteredCache.length === 0) {
+      bar.classList.add('hidden');
+      return;
+    }
+    bar.classList.remove('hidden');
+    if ($('justifSelInfo')) {
+      $('justifSelInfo').textContent = `${selectedCodes.size} selecionado(s) (máx. ${JUSTIF_MAX_SELECTION})`;
+    }
+    if ($('btnJustifOpenBatch')) $('btnJustifOpenBatch').disabled = selectedCodes.size === 0;
+    if ($('btnJustifClearSel')) $('btnJustifClearSel').disabled = selectedCodes.size === 0;
+  }
+
+  function renderList() {
+    if (SessionManager.getCurrentView() !== 'justif' && !$('justifView')) return;
+
+    if ((scope === 'inst' || scope === 'all') && !instLoaded) {
+      if (!isLoadingInstScope) {
+        isLoadingInstScope = true;
+        ensureInstrumentaisLoaded()
+          .then(() => {
+            isLoadingInstScope = false;
+            populateSectorDropdown();
+            renderList();
+          })
+          .catch(() => {
+            isLoadingInstScope = false;
+            if ($('justifList')) $('justifList').innerHTML = '<p class="hint">Falha ao carregar instrumentais. Verifique a conexão e tente novamente.</p>';
+          });
+      }
+      if ($('justifList')) $('justifList').innerHTML = '<p class="hint">Carregando 8.880 instrumentais sob demanda...</p>';
+      if ($('justifLoadMoreWrap')) $('justifLoadMoreWrap').classList.add('hidden');
+      return;
+    }
+
+    const allInScope = buildEligibleItems();
+    filteredCache = applyFiltersAndSort(allInScope);
+    syncTopAndBanners(allInScope);
+
+    const semCnt = filteredCache.filter((x) => !x.isJustified).length;
+    const jaCnt = filteredCache.filter((x) => x.isJustified).length;
+    const devCnt = filteredCache.filter((x) => x.isReturned).length;
+    if ($('jstKpiTotal')) $('jstKpiTotal').textContent = filteredCache.length.toLocaleString('pt-BR');
+    if ($('jstKpiSem')) $('jstKpiSem').textContent = semCnt.toLocaleString('pt-BR');
+    if ($('jstKpiJa')) $('jstKpiJa').textContent = jaCnt.toLocaleString('pt-BR');
+    if ($('jstKpiDev')) $('jstKpiDev').textContent = devCnt.toLocaleString('pt-BR');
+
+    syncBatchBar();
+
+    const listEl = $('justifList');
+    const loadWrap = $('justifLoadMoreWrap');
+    if (!listEl) return;
+
+    if (!filteredCache.length) {
+      listEl.innerHTML = '<p class="hint">Nenhum item pendente ou não localizado encontrado neste filtro.</p>';
+      if (loadWrap) loadWrap.classList.add('hidden');
+      return;
+    }
+
+    // Count matching BEM descriptions among eligible items in filteredCache
+    const sameBemCounts = new Map();
+    for (const it of filteredCache) {
+      if (it.isAccepted || !it._qBem) continue;
+      sameBemCounts.set(it._qBem, (sameBemCounts.get(it._qBem) || 0) + 1);
+    }
+
+    const slice = filteredCache.slice(0, visibleLimit);
+    listEl.innerHTML = slice.map((it) => {
+      const cardCls = it.isReturned ? 'is-returned' : (it.isAccepted ? 'is-accepted' : '');
+      const isChecked = !readOnly && !it.isAccepted && selectedCodes.has(it.codigo);
+      const valStr = formatBrl(it.valorBruto);
+      const sesaPillCls = it.sesaStatus === 'C' ? 'sesa-ext' : (it.sesaStatus === 'P' ? 'sesa-pat' : 'sesa-mv');
+
+      let justifPill = '<span class="pill jst-none">Sem justificativa</span>';
+      if (it.isJustified) {
+        const cls = it.isAccepted ? 'jst-ok' : (it.isReturned ? 'jst-dev' : 'jst-pend');
+        justifPill = `<span class="pill ${cls}">${safe(it.ctrlStatus || 'Pendente análise')}</span>`;
+      }
+
+      const prevHtml = it.detail ? `<div class="justif-prev-box">
+        <strong>${safe(it.detail.motivoPadrao)}</strong>${it.detail.docReferencia ? ` · Ref.: ${safe(it.detail.docReferencia)}` : ''}
+        ${it.detail.detalhamento ? `<small>${safe(it.detail.detalhamento)}</small>` : ''}
+        <small>v${it.detail.versao || 1} · ${safe(it.detail.responsavelNome)}${it.detail.responsavelContato ? ` (${safe(it.detail.responsavelContato)})` : ''} · ${safe(it.detail.dataHoraServidor || '')}</small>
+        ${it.detail.obsControladoria ? `<div class="justif-obs-box" style="margin-top:5px"><strong>Obs. Controladoria:</strong> ${safe(it.detail.obsControladoria)}</div>` : ''}
+      </div>` : '';
+
+      const sameTotal = (!readOnly && !it.isAccepted && it._qBem) ? (sameBemCounts.get(it._qBem) || 0) : 0;
+      const actionBtnLabel = it.isAccepted
+        ? 'Validada (bloqueada)'
+        : (it.isReturned ? 'Corrigir devolvida' : (it.isJustified ? 'Atualizar justificativa' : 'Justificar'));
+
+      const actionsHtml = !readOnly ? `<div class="justif-card-actions">
+        ${it.isAccepted
+          ? '<span class="hint" style="font-weight:600;color:#166534">Aceita pela Controladoria — edição bloqueada</span>'
+          : `<button type="button" class="${it.isReturned ? 'primary' : 'secondary'} btn-sm" data-jst-edit="${safe(it.codigo)}">${actionBtnLabel}</button>`}
+        ${sameTotal > 1 ? `<button type="button" class="secondary btn-sm" data-jst-same="${safe(it.codigo)}">Selecionar iguais (${sameTotal})</button>` : ''}
+      </div>` : '';
+
+      return `<div class="justif-item ${cardCls}">
+        <div class="justif-item-top">
+          ${(!readOnly && !it.isAccepted) ? `<input type="checkbox" class="justif-check" data-jst-check="${safe(it.codigo)}" ${isChecked ? 'checked' : ''} aria-label="Selecionar ${safe(it.plaqueta)}">` : ''}
+          <div class="justif-item-main">
+            <div style="display:flex;gap:5px;flex-wrap:wrap;margin-bottom:4px">
+              ${justifPill}
+              <span class="pill ${it.invStatus === 'Não localizado' ? 'warn' : 'err'}">${safe(it.invStatus)}</span>
+              <span class="pill ${sesaPillCls}">${safe(it.sesaStatusLabel)}</span>
+              ${it.categoria !== 'Regular' ? `<span class="pill info">${safe(it.categoria)}</span>` : ''}
+            </div>
+            <strong>${safe(it.plaqueta)} · ${safe(it.bem)}</strong>
+            <small>Cód.: ${safe(it.codigo)} · Setor: ${safe(it.setor)}${it.localidade ? ` · Loc.: ${safe(it.localidade)}` : ''}${valStr ? ` · Valor SESA: ${safe(valStr)}` : ''}</small>
+          </div>
+        </div>
+        ${prevHtml}
+        ${actionsHtml}
+      </div>`;
+    }).join('');
+
+    if (loadWrap) {
+      if (filteredCache.length > slice.length) {
+        if ($('justifListInfo')) {
+          $('justifListInfo').textContent = `Exibindo ${slice.length.toLocaleString('pt-BR')} de ${filteredCache.length.toLocaleString('pt-BR')} itens elegíveis.`;
+        }
+        loadWrap.classList.remove('hidden');
+      } else {
+        loadWrap.classList.add('hidden');
+      }
+    }
+  }
+
+  function selectVisibleEligible() {
+    if (readOnly) return;
+    let added = 0;
+    const slice = filteredCache.slice(0, visibleLimit);
+    for (const it of slice) {
+      if (it.isAccepted) continue;
+      if (selectedCodes.has(it.codigo)) continue;
+      if (selectedCodes.size >= JUSTIF_MAX_SELECTION) break;
+      selectedCodes.add(it.codigo);
+      added++;
+    }
+    if (selectedCodes.size >= JUSTIF_MAX_SELECTION && added === 0) {
+      toast(`Limite máximo de ${JUSTIF_MAX_SELECTION} itens selecionados atingido.`);
+    }
+    renderList();
+  }
+
+  function selectSameDescription(codigo) {
+    if (readOnly) return;
+    const baseItem = filteredCache.find((x) => x.codigo === codigo);
+    if (!baseItem || !baseItem._qBem) return;
+    let added = 0;
+    let hitCap = false;
+    for (const it of filteredCache) {
+      if (it.isAccepted) continue;
+      if (it._qBem !== baseItem._qBem) continue;
+      if (selectedCodes.has(it.codigo)) continue;
+      if (selectedCodes.size >= JUSTIF_MAX_SELECTION) {
+        hitCap = true;
+        break;
+      }
+      selectedCodes.add(it.codigo);
+      added++;
+    }
+    toast(hitCap
+      ? `Marcados itens com descrição igual (limite de ${JUSTIF_MAX_SELECTION} atingido).`
+      : `${added} item(ns) com a mesma descrição marcado(s) (itens Aceitos ignorados).`);
+    renderList();
+  }
+
+  function populateMotivoSelect() {
+    const sel = $('justifMotivo');
+    if (!sel) return;
+    sel.innerHTML = '<option value="">Selecione o motivo...</option>';
+    for (const m of JUSTIF_MOTIVOS) {
+      const opt = document.createElement('option');
+      opt.value = m.value;
+      opt.textContent = m.value;
+      sel.append(opt);
+    }
+  }
+
+  function syncMotivoFormFields() {
+    const motivoVal = $('justifMotivo')?.value || '';
+    const meta = JUSTIF_MOTIVOS.find((m) => m.value === motivoVal) || null;
+    const textWrap = $('justifDocTextWrap');
+    const secWrap = $('justifDocSectorWrap');
+    const otherWrap = $('justifDocOtherWrap');
+    const detLabel = $('justifDetailLabel');
+
+    if (!meta) {
+      if (textWrap) textWrap.classList.add('hidden');
+      if (secWrap) secWrap.classList.add('hidden');
+      if (otherWrap) otherWrap.classList.add('hidden');
+      if (detLabel) detLabel.textContent = 'Detalhamento / observação';
+      return;
+    }
+
+    if (meta.docType === 'sector') {
+      if (textWrap) textWrap.classList.add('hidden');
+      if (secWrap) secWrap.classList.remove('hidden');
+      const secVal = $('justifDocSectorSelect')?.value || '';
+      if (otherWrap) otherWrap.classList.toggle('hidden', secVal !== JUSTIF_OTHER_SECTOR_VAL);
+    } else {
+      if (secWrap) secWrap.classList.add('hidden');
+      if (otherWrap) otherWrap.classList.add('hidden');
+      if (textWrap) textWrap.classList.remove('hidden');
+      if ($('justifDocTextLabel')) $('justifDocTextLabel').textContent = meta.docLabel;
+      if ($('justifDocText')) $('justifDocText').placeholder = meta.docPlaceholder || '';
+    }
+
+    if (detLabel) {
+      detLabel.textContent = meta.detailRequired
+        ? 'Detalhamento / observação (obrigatório — mín. 5 caracteres)'
+        : 'Detalhamento / observação (opcional)';
+    }
+  }
+
+  function openFormForCodes(codes) {
+    if (readOnly) return toast('Justificativas encerradas — modo somente consulta.');
+    const codeSet = new Set(codes.map((c) => String(c)));
+    const targets = filteredCache.filter((it) => codeSet.has(it.codigo) && !it.isAccepted);
+    if (!targets.length) return toast('Nenhum item elegível selecionado (itens Aceitos não podem ser editados).');
+
+    modalTargets = targets;
+    populateMotivoSelect();
+
+    if ($('justifModalTitle')) {
+      $('justifModalTitle').textContent = targets.length === 1
+        ? 'Justificar item'
+        : `Justificar ${targets.length} itens em lote`;
+    }
+    if ($('justifModalContext')) {
+      $('justifModalContext').textContent = targets.length === 1
+        ? `${targets[0].plaqueta} · ${targets[0].bem} (${targets[0].setor})`
+        : `${targets.length} itens selecionados · envio automático em blocos de até ${JUSTIF_BATCH_CHUNK_SIZE}.`;
+    }
+
+    const retBox = $('justifModalReturnedBox');
+    const single = targets.length === 1 ? targets[0] : null;
+    if (retBox) {
+      if (single && single.isReturned) {
+        retBox.innerHTML = `<strong>Devolvida pela Controladoria:</strong> ${safe(single.detail?.obsControladoria || 'Verifique e reenvie a justificativa corrigida.')}`;
+        retBox.classList.remove('hidden');
+      } else {
+        retBox.classList.add('hidden');
+        retBox.innerHTML = '';
+      }
+    }
+
+    // Reset & pre-fill
+    if ($('justifMotivo')) $('justifMotivo').value = '';
+    if ($('justifDocText')) $('justifDocText').value = '';
+    if ($('justifDocSectorSelect')) $('justifDocSectorSelect').value = '';
+    if ($('justifDocOtherInput')) $('justifDocOtherInput').value = '';
+    if ($('justifDetalhamento')) $('justifDetalhamento').value = '';
+    if ($('justifSubmitProgress')) $('justifSubmitProgress').classList.add('hidden');
+
+    if (single && single.detail) {
+      const det = single.detail;
+      if ($('justifMotivo') && JUSTIF_MOTIVOS.some((m) => m.value === det.motivoPadrao)) {
+        $('justifMotivo').value = det.motivoPadrao;
+      }
+      if (det.motivoPadrao === JUSTIF_TRANSFER_MOTIVO && $('justifDocSectorSelect')) {
+        const ref = String(det.docReferencia || '').trim();
+        const hasOpt = [...$('justifDocSectorSelect').options].some((o) => o.value === ref);
+        if (hasOpt) {
+          $('justifDocSectorSelect').value = ref;
+        } else if (ref) {
+          $('justifDocSectorSelect').value = JUSTIF_OTHER_SECTOR_VAL;
+          if ($('justifDocOtherInput')) $('justifDocOtherInput').value = ref;
+        }
+      } else if ($('justifDocText')) {
+        $('justifDocText').value = det.docReferencia || '';
+      }
+      if ($('justifDetalhamento')) $('justifDetalhamento').value = det.detalhamento || '';
+    }
+
+    syncMotivoFormFields();
+    modalOpen = true;
+    if ($('justifFormModal')) $('justifFormModal').classList.remove('hidden');
+  }
+
+  function closeModal() {
+    if (!modalOpen || isSubmitting) return;
+    modalOpen = false;
+    modalTargets = [];
+    if ($('justifFormModal')) $('justifFormModal').classList.add('hidden');
+  }
+
+  async function submitForm() {
+    if (isSubmitting || readOnly || !modalTargets.length) return;
+    if (!navigator.onLine) return toast('É necessário estar online para enviar justificativas.');
+
+    const motivoPadrao = $('justifMotivo')?.value || '';
+    const meta = JUSTIF_MOTIVOS.find((m) => m.value === motivoPadrao);
+    if (!meta) return toast('Selecione um motivo padronizado.');
+
+    let docReferencia = '';
+    if (meta.docType === 'sector') {
+      const secChoice = $('justifDocSectorSelect')?.value || '';
+      if (!secChoice) return toast('Selecione o setor de destino / empréstimo.');
+      if (secChoice === JUSTIF_OTHER_SECTOR_VAL) {
+        const otherVal = ($('justifDocOtherInput')?.value || '').trim();
+        if (otherVal.length < 2) return toast('Informe o setor ou destino externo.');
+        docReferencia = otherVal;
+      } else {
+        docReferencia = secChoice;
+      }
+    } else {
+      docReferencia = ($('justifDocText')?.value || '').trim();
+    }
+
+    const detalhamento = ($('justifDetalhamento')?.value || '').trim();
+    if (meta.detailRequired && detalhamento.length < 5) {
+      return toast('Para "Outro motivo", o detalhamento é obrigatório (mínimo 5 caracteres).');
+    }
+
+    const eligibleTargets = modalTargets.filter((it) => !it.isAccepted);
+    if (!eligibleTargets.length) {
+      return toast('Todos os itens selecionados já foram aceitos pela Controladoria.');
+    }
+
+    const total = eligibleTargets.length;
+    const chunks = [];
+    for (let i = 0; i < total; i += JUSTIF_BATCH_CHUNK_SIZE) {
+      chunks.push(eligibleTargets.slice(i, i + JUSTIF_BATCH_CHUNK_SIZE));
+    }
+
+    const runBatchId = makeUuid();
+    const progEl = $('justifSubmitProgress');
+    const btn = $('btnJustifSubmit');
+    isSubmitting = true;
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = 'Enviando...';
+    }
+    if (progEl) {
+      progEl.className = 'banner info';
+      progEl.classList.remove('hidden');
+    }
+
+    const savedCodesAll = [];
+    const skippedAccAll = [];
+    const skippedLocAll = [];
+    let processedCount = 0;
+
+    try {
+      for (let i = 0; i < chunks.length; i++) {
+        const chunk = chunks[i];
+        if (progEl) {
+          progEl.textContent = `Enviando ${processedCount}/${total}... (bloco ${i + 1} de ${chunks.length})`;
+        }
+
+        const data = await postApi('submitJustificativas', {
+          justifCode,
+          batchId: `${runBatchId}-c${i + 1}`,
+          responsavelNome: profile.nome,
+          responsavelContato: profile.contato,
+          motivoPadrao,
+          docReferencia,
+          detalhamento,
+          items: chunk.map((it) => ({
+            codigo: it.codigo,
+            plaqueta: it.plaqueta,
+            bem: it.bem,
+            categoria: it.categoria,
+            setorOrigem: it.setor,
+            localidadeOrigem: it.localidade,
+            statusSesa: it.sesaStatusLabel
+          }))
+        });
+
+        if (!data.ok) {
+          if (data.code === 'JUSTIF_CLOSED') {
+            readOnly = true;
+            justifStatus = 'ENCERRADA';
+            isSubmitting = false;
+            closeModal();
+            renderList();
+            toast(data.error || 'Justificativas encerradas pela Controladoria.', 5000);
+            return;
+          }
+          throw new Error(data.error || 'Falha ao gravar justificativas.');
+        }
+
+        if (Array.isArray(data.savedCodes)) savedCodesAll.push(...data.savedCodes);
+        if (Array.isArray(data.skippedAcceptedCodes)) skippedAccAll.push(...data.skippedAcceptedCodes);
+        if (Array.isArray(data.skippedLocatedCodes)) skippedLocAll.push(...data.skippedLocatedCodes);
+        processedCount += chunk.length;
+      }
+
+      if (progEl) progEl.textContent = `Concluído: ${processedCount}/${total} processado(s). Atualizando...`;
+      for (const c of [...savedCodesAll, ...skippedAccAll, ...skippedLocAll]) {
+        selectedCodes.delete(c);
+      }
+
+      isSubmitting = false;
+      closeModal();
+      await refreshData({ silent: true });
+
+      const parts = [`${savedCodesAll.length} justificativa(s) registrada(s)`];
+      if (skippedAccAll.length > 0) parts.push(`${skippedAccAll.length} pulada(s) por já estarem Aceitas`);
+      if (skippedLocAll.length > 0) parts.push(`${skippedLocAll.length} pulada(s) por já terem sido localizadas`);
+      toast(parts.join(' · ') + '.', 5200);
+    } catch (err) {
+      if (savedCodesAll.length > 0) {
+        for (const c of [...savedCodesAll, ...skippedAccAll, ...skippedLocAll]) {
+          selectedCodes.delete(c);
+        }
+        await refreshData({ silent: true }).catch(() => {});
+        toast(`Envio parcial: ${savedCodesAll.length} salva(s), falha no bloco seguinte (${err?.message || 'erro'}). Os restantes seguem selecionados.`, 6000);
+      } else {
+        toast(`Falha ao salvar: ${err?.message || 'erro de rede'}`, 5000);
+      }
+    } finally {
+      isSubmitting = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = 'Salvar justificativa';
+      }
+      if (progEl) progEl.classList.add('hidden');
+    }
+  }
+
+  async function enterWithCode(rawCode, nome, contato) {
+    const code = normalizeJustifCodeClient(rawCode);
+    const cleanNome = String(nome || '').trim();
+    const cleanContato = String(contato || '').trim();
+    if (code.length < 4) return toast('Informe o código de justificativas (ex.: J-7K9M2P).');
+    if (cleanNome.length < 3) return toast('Informe seu nome completo (mínimo 3 caracteres).');
+    if (cleanContato.length < 2) return toast('Informe seu cargo/setor ou e-mail.');
+    if (!navigator.onLine) return toast('É necessário estar online para acessar as justificativas.');
+
+    const btn = $('btnEnterJustif');
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = 'Validando...';
+    }
+    try {
+      const data = await postApi('getJustifBundle', {
+        justifCode: code,
+        includeDashboard: true,
+        forceRefresh: true
+      });
+      if (!data.ok) {
+        toast(data.error || 'Código de justificativas inválido.', 4500);
+        return;
+      }
+
+      justifCode = code;
+      inventarioId = String(data.inventarioId || '').trim().toUpperCase();
+      justifStatus = data.justifStatus || 'ENCERRADA';
+      readOnly = Boolean(data.readOnly);
+      openedAt = data.openedAt || '';
+      closedAt = data.closedAt || '';
+
+      saveProfile(cleanNome, cleanContato);
+      saveJustifSession(code, inventarioId);
+
+      if (data.dashboard && data.dashboard.ok) {
+        DashboardRenderer.applyData(data.dashboard);
+      }
+      DashboardRenderer.setJustifDetails(inventarioId, data.justifFields, data.justifRows);
+
+      selectedCodes.clear();
+      visibleLimit = JUSTIF_PAGE_SIZE;
+      populateSectorDropdown();
+      SessionManager.showView('justif');
+      renderList();
+      toast(readOnly ? `Acesso em modo consulta (${inventarioId}).` : `Conectado às justificativas de ${inventarioId}!`);
+    } catch (err) {
+      toast(`Erro ao acessar justificativas: ${err?.message || 'falha de rede'}`, 4500);
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = 'Entrar nas Justificativas';
+      }
+    }
+  }
+
+  async function refreshData(opts = {}) {
+    if (!justifCode || !navigator.onLine) return false;
+    const btn = $('btnJustifRefresh');
+    if (!opts.silent && btn) btn.disabled = true;
+    try {
+      const data = await postApi('getJustifBundle', {
+        justifCode,
+        includeDashboard: true,
+        forceRefresh: true
+      });
+      if (!data.ok) {
+        if (!opts.silent) toast(data.error || 'Falha ao atualizar justificativas.');
+        return false;
+      }
+      justifStatus = data.justifStatus || justifStatus;
+      readOnly = Boolean(data.readOnly);
+      openedAt = data.openedAt || openedAt;
+      closedAt = data.closedAt || closedAt;
+      if (data.dashboard && data.dashboard.ok) {
+        DashboardRenderer.applyData(data.dashboard);
+      }
+      DashboardRenderer.setJustifDetails(data.inventarioId || inventarioId, data.justifFields, data.justifRows);
+      renderList();
+      return true;
+    } catch {
+      if (!opts.silent) toast('Falha ao atualizar justificativas.');
+      return false;
+    } finally {
+      if (!opts.silent && btn) btn.disabled = false;
+    }
+  }
+
+  function copyShareLink() {
+    if (!justifCode) return;
+    const url = buildJustifDeepLink(justifCode, selectedSector);
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      navigator.clipboard.writeText(url).then(() => toast('Link de justificativas copiado!')).catch(() => prompt('Copie o link:', url));
+    } else {
+      prompt('Copie o link:', url);
+    }
+  }
+
+  function onCatalogReady() {
+    populateSectorDropdown();
+    if (SessionManager.getCurrentView() === 'justif') renderList();
+  }
+
+  function onInstLoaded() {
+    if (SessionManager.getCurrentView() === 'justif' && (scope === 'inst' || scope === 'all')) {
+      populateSectorDropdown();
+      renderList();
+    }
+  }
+
+  function init() {
+    if (initialized) return;
+    initialized = true;
+    syncProfileInputs();
+
+    if ($('justifSector')) {
+      $('justifSector').onchange = (e) => {
+        selectedSector = e.target.value;
+        visibleLimit = JUSTIF_PAGE_SIZE;
+        renderList();
+      };
+    }
+    if ($('justifScope')) {
+      $('justifScope').onchange = (e) => {
+        scope = e.target.value || 'regular';
+        visibleLimit = JUSTIF_PAGE_SIZE;
+        populateSectorDropdown();
+        renderList();
+      };
+    }
+    if ($('justifSesaFilter')) {
+      $('justifSesaFilter').onchange = (e) => {
+        sesaFilter = e.target.value || 'all';
+        visibleLimit = JUSTIF_PAGE_SIZE;
+        renderList();
+      };
+    }
+    if ($('justifStatusFilter')) {
+      $('justifStatusFilter').onchange = (e) => {
+        statusFilter = e.target.value || 'all';
+        visibleLimit = JUSTIF_PAGE_SIZE;
+        renderList();
+      };
+    }
+    if ($('justifSort')) {
+      $('justifSort').onchange = (e) => {
+        sortMode = e.target.value || 'priority';
+        renderList();
+      };
+    }
+    if ($('justifSearch')) {
+      let tmr = null;
+      $('justifSearch').oninput = (e) => {
+        searchQuery = e.target.value || '';
+        if (tmr) clearTimeout(tmr);
+        tmr = setTimeout(() => {
+          tmr = null;
+          visibleLimit = JUSTIF_PAGE_SIZE;
+          renderList();
+        }, 120);
+      };
+    }
+
+    if ($('btnJustifFilterReturned')) {
+      $('btnJustifFilterReturned').onclick = () => {
+        statusFilter = 'devolvida';
+        if ($('justifStatusFilter')) $('justifStatusFilter').value = 'devolvida';
+        visibleLimit = JUSTIF_PAGE_SIZE;
+        renderList();
+      };
+    }
+    if ($('btnJustifLoadMore')) {
+      $('btnJustifLoadMore').onclick = () => {
+        visibleLimit += JUSTIF_PAGE_SIZE;
+        renderList();
+      };
+    }
+    if ($('btnJustifSelVisible')) $('btnJustifSelVisible').onclick = selectVisibleEligible;
+    if ($('btnJustifClearSel')) {
+      $('btnJustifClearSel').onclick = () => {
+        selectedCodes.clear();
+        renderList();
+      };
+    }
+    if ($('btnJustifOpenBatch')) {
+      $('btnJustifOpenBatch').onclick = () => openFormForCodes([...selectedCodes]);
+    }
+    if ($('btnJustifRefresh')) $('btnJustifRefresh').onclick = () => refreshData({ silent: false });
+    if ($('btnJustifShareLink')) $('btnJustifShareLink').onclick = copyShareLink;
+    if ($('btnJustifEditProfile')) {
+      $('btnJustifEditProfile').onclick = () => {
+        SessionManager.showView('portal');
+        SessionManager.openSubPanel('justifJoinPanel');
+        if ($('justifRespName')) $('justifRespName').focus();
+      };
+    }
+    if ($('btnJustifPortal')) {
+      $('btnJustifPortal').onclick = () => SessionManager.showView('portal');
+    }
+
+    if ($('justifList')) {
+      $('justifList').addEventListener('change', (ev) => {
+        const chk = ev?.target?.closest ? ev.target.closest('[data-jst-check]') : null;
+        if (!chk) return;
+        const cod = chk.dataset.jstCheck;
+        if (chk.checked) {
+          if (selectedCodes.size >= JUSTIF_MAX_SELECTION) {
+            chk.checked = false;
+            toast(`Limite máximo de ${JUSTIF_MAX_SELECTION} itens por lote.`);
+            return;
+          }
+          selectedCodes.add(cod);
+        } else {
+          selectedCodes.delete(cod);
+        }
+        syncBatchBar();
+      });
+      $('justifList').addEventListener('click', (ev) => {
+        const target = ev?.target?.nodeType === 3 ? ev.target.parentElement : ev?.target;
+        const editBtn = target?.closest ? target.closest('[data-jst-edit]') : null;
+        if (editBtn) {
+          openFormForCodes([editBtn.dataset.jstEdit]);
+          return;
+        }
+        const sameBtn = target?.closest ? target.closest('[data-jst-same]') : null;
+        if (sameBtn) {
+          selectSameDescription(sameBtn.dataset.jstSame);
+        }
+      });
+    }
+
+    if ($('justifMotivo')) $('justifMotivo').onchange = syncMotivoFormFields;
+    if ($('justifDocSectorSelect')) $('justifDocSectorSelect').onchange = syncMotivoFormFields;
+    if ($('btnJustifModalClose')) $('btnJustifModalClose').onclick = closeModal;
+    if ($('btnJustifModalCancel')) $('btnJustifModalCancel').onclick = closeModal;
+    if ($('justifFormModal')) {
+      $('justifFormModal').addEventListener('click', (ev) => {
+        if (ev.target === $('justifFormModal')) closeModal();
+      });
+    }
+    document.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape' && modalOpen) closeModal();
+    });
+    if ($('btnJustifSubmit')) $('btnJustifSubmit').onclick = submitForm;
+  }
+
+  return {
+    init,
+    enterWithCode,
+    refreshData,
+    setPendingDeepLinkSector,
+    onCatalogReady,
+    onInstLoaded,
+    registerExportColumns,
+    openFormForCodes,
+    closeModal,
+    isModalOpen: () => modalOpen,
+    selectSameDescription,
+    getFilteredCount: () => filteredCache.length,
+    getSelectedCodes: () => [...selectedCodes]
   };
 })();
 
@@ -4900,6 +6541,7 @@ function stopCamera() {
 $('openManagerBtn').onclick = () => SessionManager.openSubPanel('managerPanel');
 $('openJoinBtn').onclick = () => SessionManager.openSubPanel('joinPanel');
 $('openWatchBtn').onclick = () => SessionManager.openSubPanel('watchPanel');
+if ($('openJustifBtn')) $('openJustifBtn').onclick = () => SessionManager.openSubPanel('justifJoinPanel');
 
 $('btnStartSession').onclick = () => SessionManager.authenticateManager();
 $('mgrPassword').addEventListener('keydown', (e) => { if (e.key === 'Enter') SessionManager.authenticateManager(); });
@@ -4912,12 +6554,38 @@ $('btnCopyCode').onclick = () => SessionManager.copyCode();
 $('btnShareWhatsApp').onclick = () => SessionManager.shareWhatsApp();
 $('btnMgrGoCollect').onclick = () => SessionManager.showView('collector');
 $('btnMgrGoDash').onclick = () => SessionManager.openDashboard();
+if ($('mgrJustifInvSelect')) $('mgrJustifInvSelect').onchange = () => SessionManager.renderManagerJustifBox();
+if ($('btnMgrOpenJustif')) $('btnMgrOpenJustif').onclick = () => SessionManager.openJustifCode();
+if ($('btnMgrCloseJustif')) $('btnMgrCloseJustif').onclick = () => SessionManager.closeJustifCode();
+if ($('btnMgrCopyJustifCode')) $('btnMgrCopyJustifCode').onclick = () => SessionManager.copyManagerJustifCode();
+if ($('btnMgrCopyJustifLink')) $('btnMgrCopyJustifLink').onclick = () => SessionManager.copyManagerJustifLink();
+if ($('btnMgrShareJustifWa')) $('btnMgrShareJustifWa').onclick = () => SessionManager.shareManagerJustifWhatsApp();
 
 $('btnJoinSession').onclick = () => SessionManager.joinSession($('joinCode').value);
 $('joinCode').addEventListener('keydown', (e) => { if (e.key === 'Enter') SessionManager.joinSession($('joinCode').value); });
 
 $('btnWatchSession').onclick = () => SessionManager.openDashboard($('watchCode').value);
 $('watchCode').addEventListener('keydown', (e) => { if (e.key === 'Enter') SessionManager.openDashboard($('watchCode').value); });
+
+if ($('btnEnterJustif')) {
+  $('btnEnterJustif').onclick = () => JustificationManager.enterWithCode(
+    $('justifJoinCode')?.value,
+    $('justifRespName')?.value,
+    $('justifRespContact')?.value
+  );
+}
+if ($('justifJoinCode')) {
+  $('justifJoinCode').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      JustificationManager.enterWithCode(
+        $('justifJoinCode')?.value,
+        $('justifRespName')?.value,
+        $('justifRespContact')?.value
+      );
+    }
+  });
+}
+JustificationManager.init();
 
 $('btnCollectorDash').onclick = () => SessionManager.openDashboard();
 $('btnCollectorPortal').onclick = () => {
