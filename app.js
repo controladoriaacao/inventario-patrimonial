@@ -415,18 +415,59 @@ function isPureNumericNon11121(rawInput) {
   return d;
 }
 
-function lookupNumericInstOnly(rawInput) {
-  const d = isPureNumericNon11121(rawInput);
-  if (!d) return { matches: [], keyUsed: '' };
-  const cand = (d.startsWith('11') && d.length > 2) ? d.slice(2) : d;
-  if (instNumeric12Index.has(cand)) return { matches: instNumeric12Index.get(cand), keyUsed: cand };
-  if (cand.length < 12) {
-    const pad12 = cand.padStart(12, '0');
+function extractSesaNo11(clean, d) {
+  if (!d || !d.startsWith('11') || d.length <= 2) return '';
+  if (d.length >= 7 || /^11\s+\d/.test(clean)) return d.slice(2);
+  return '';
+}
+
+function lookupRegularByDigits(dig) {
+  if (!dig) return null;
+  if (regularNumericIndex.has(dig)) return { matches: regularNumericIndex.get(dig), keyUsed: dig };
+  for (const len of [12, 11, 13]) {
+    if (dig.length < len) {
+      const padded = dig.padStart(len, '0');
+      if (regularNumericIndex.has(padded)) return { matches: regularNumericIndex.get(padded), keyUsed: padded };
+    }
+  }
+  const stripped = stripLeadingZeros(dig);
+  if (regularIntIndex.has(stripped)) return { matches: regularIntIndex.get(stripped), keyUsed: stripped };
+  return null;
+}
+
+function lookupSesaOnlyByDigits(dig) {
+  if (!dig) return null;
+  if (sesaOnlyNon11121Index.has(dig)) return { matches: sesaOnlyNon11121Index.get(dig), keyUsed: dig };
+  const stripped = stripLeadingZeros(dig);
+  if (sesaOnlyNon11121IntIndex.has(stripped)) return { matches: sesaOnlyNon11121IntIndex.get(stripped), keyUsed: stripped };
+  return null;
+}
+
+function lookupInst12ByDigits(dig) {
+  if (!dig) return null;
+  if (instNumeric12Index.has(dig)) return { matches: instNumeric12Index.get(dig), keyUsed: dig };
+  if (dig.length < 12) {
+    const pad12 = dig.padStart(12, '0');
     if (instNumeric12Index.has(pad12)) return { matches: instNumeric12Index.get(pad12), keyUsed: pad12 };
   }
-  const stripped = stripLeadingZeros(cand);
-  if (instNumeric12IntIndex.has(stripped)) return { matches: instNumeric12IntIndex.get(stripped), keyUsed: cand };
-  return { matches: [], keyUsed: cand };
+  const stripped = stripLeadingZeros(dig);
+  if (instNumeric12IntIndex.has(stripped)) return { matches: instNumeric12IntIndex.get(stripped), keyUsed: dig };
+  return null;
+}
+
+function lookupNumericInstOnly(rawInput) {
+  const clean = String(rawInput ?? '').trim().toUpperCase();
+  const d = isPureNumericNon11121(clean);
+  if (!d) return { matches: [], keyUsed: '' };
+  const no11 = extractSesaNo11(clean, d);
+  const candidates = (no11 && d.length <= 6 && /^11\s+\d/.test(clean))
+    ? [no11, d]
+    : (no11 ? [d, no11] : [d]);
+  for (const cand of candidates) {
+    const hit = lookupInst12ByDigits(cand);
+    if (hit) return hit;
+  }
+  return { matches: [], keyUsed: no11 || d };
 }
 
 async function ensureInstrumentaisLoaded() {
@@ -564,6 +605,12 @@ function findAssetsByCode(rawInput) {
     const d = clean.replace(/\D/g, '');
     if (!d) return { matches: [], keyUsed: clean };
 
+    // Match exato por dígitos compactados (ex.: "11 120000119910" ou "11 121000005391")
+    if (d !== clean) {
+      if (regularExactIndex.has(d)) return { matches: regularExactIndex.get(d), keyUsed: d };
+      if (sesaOnlyExactIndex.has(d)) return { matches: sesaOnlyExactIndex.get(d), keyUsed: d };
+    }
+
     // 4a. Trava explícita série 11121 (14 dígitos): NUNCA remove "11" para cair em 11000 regulares
     if (/^11121\d{9}$/.test(d)) {
       if (d === '11121000001679') {
@@ -578,52 +625,26 @@ function findAssetsByCode(rawInput) {
       return { matches: [], keyUsed: d };
     }
 
-    // 4b. Regulares MV fora de 11121 (anti-colisão: não casa 11121 nem INST-)
-    if (regularNumericIndex.has(d)) return { matches: regularNumericIndex.get(d), keyUsed: d };
-    const stripped = stripLeadingZeros(d);
-    if (d.startsWith('11') && d.length > 2) {
-      const no11 = d.slice(2);
-      if (regularNumericIndex.has(no11)) return { matches: regularNumericIndex.get(no11), keyUsed: no11 };
-      for (const len of [12, 11, 13]) {
-        if (no11.length < len) {
-          const padded = no11.padStart(len, '0');
-          if (regularNumericIndex.has(padded)) return { matches: regularNumericIndex.get(padded), keyUsed: padded };
-        }
-      }
-      const no11Stripped = stripLeadingZeros(no11);
-      if (regularIntIndex.has(no11Stripped)) return { matches: regularIntIndex.get(no11Stripped), keyUsed: no11 };
-    } else {
-      for (const len of [12, 11, 13]) {
-        if (d.length < len) {
-          const padded = d.padStart(len, '0');
-          if (regularNumericIndex.has(padded)) return { matches: regularNumericIndex.get(padded), keyUsed: padded };
-        }
-      }
-      if (regularIntIndex.has(stripped)) return { matches: regularIntIndex.get(stripped), keyUsed: stripped };
-    }
+    // 4b-4d. Busca direta primeiro; só remove prefixo SESA "11" em códigos SESA reais (>=7 dígitos ou "11 ...")
+    const no11 = extractSesaNo11(clean, d);
+    const candidates = (no11 && d.length <= 6 && /^11\s+\d/.test(clean))
+      ? [no11, d]
+      : (no11 ? [d, no11] : [d]);
 
-    // 4c. Só na SESA fora de 11121 (240 bens regulares)
-    if (sesaOnlyNon11121Index.has(d)) return { matches: sesaOnlyNon11121Index.get(d), keyUsed: d };
-    if (d.startsWith('11') && d.length > 2) {
-      const no11 = d.slice(2);
-      if (sesaOnlyNon11121Index.has(no11)) return { matches: sesaOnlyNon11121Index.get(no11), keyUsed: no11 };
-      const no11Stripped = stripLeadingZeros(no11);
-      if (sesaOnlyNon11121IntIndex.has(no11Stripped)) return { matches: sesaOnlyNon11121IntIndex.get(no11Stripped), keyUsed: no11 };
-    } else if (sesaOnlyNon11121IntIndex.has(stripped)) {
-      return { matches: sesaOnlyNon11121IntIndex.get(stripped), keyUsed: stripped };
-    }
+    for (const cand of candidates) {
+      const regHit = lookupRegularByDigits(cand);
+      if (regHit) return regHit;
 
-    // 4d. Instrumentais com plaqueta numérica de 12 dígitos (somente quando Modo Instrumentais ativo)
-    if (instModeEnabled && instLoaded) {
-      const cand = (d.startsWith('11') && d.length > 2) ? d.slice(2) : d;
-      if (instNumeric12Index.has(cand)) return { matches: instNumeric12Index.get(cand), keyUsed: cand };
-      if (cand.length < 12) {
-        const padInst = cand.padStart(12, '0');
-        if (instNumeric12Index.has(padInst)) return { matches: instNumeric12Index.get(padInst), keyUsed: padInst };
+      const sesaHit = lookupSesaOnlyByDigits(cand);
+      if (sesaHit) return sesaHit;
+
+      if (instModeEnabled && instLoaded) {
+        const instHit = lookupInst12ByDigits(cand);
+        if (instHit) return instHit;
       }
     }
 
-    return { matches: [], keyUsed: d.startsWith('11') && d.length > 2 ? d.slice(2) : d };
+    return { matches: [], keyUsed: no11 || d, strippedSesa11: Boolean(no11) };
   }
 
   // 5. Alfanuméricos carregados no modo Instrumentais (fallback exato)
@@ -5225,7 +5246,7 @@ async function lookup() {
     }
   }
 
-  let { matches, keyUsed } = findAssetsByCode(raw);
+  let { matches, keyUsed, strippedSesa11 } = findAssetsByCode(raw);
 
   // Fallback automático exclusivo para os 542 instrumentais numéricos (sem colisão com INST- nem 11121)
   if (!matches.length && isPureNumericNon11121(raw)) {
@@ -5252,7 +5273,10 @@ async function lookup() {
   }
 
   if (!matches.length) {
-    $('result').innerHTML = `<div class="asset"><strong>Patrimônio não encontrado</strong><p class="hint">Código utilizado na busca: ${safe(keyUsed)}. Confira a leitura ou tente a digitação manual.</p></div>`;
+    const codeMsg = (strippedSesa11 && keyUsed && keyUsed !== raw)
+      ? `${safe(keyUsed)} (lido: ${safe(raw)})`
+      : safe(keyUsed);
+    $('result').innerHTML = `<div class="asset"><strong>Patrimônio não encontrado</strong><p class="hint">Código utilizado na busca: ${codeMsg}. Confira a leitura ou tente a digitação manual.</p></div>`;
     return;
   }
   if (matches.length > 1) {
@@ -6762,7 +6786,7 @@ function runAssetSearch() {
   }
   const q = normalizeSearchText(rawQ);
   const digQ = rawQ.replace(/\D/g, '');
-  const no11Q = digQ.startsWith('11') && digQ.length > 4 ? digQ.slice(2) : '';
+  const no11Q = extractSesaNo11(rawQ.toUpperCase(), digQ);
   const found = [];
   const pools = [BASE, SESA_ONLY];
   if (instModeEnabled && instLoaded) pools.push(INST_BASE);
