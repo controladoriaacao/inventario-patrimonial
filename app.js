@@ -1166,10 +1166,24 @@ const DashboardRenderer = (() => {
   let justifDetailsInvId = '';
   let justifFetchPromise = null;
 
+  // Ciclo F: Camadas Pós-Inventário & CME
+  let activeLayer = 0; // 0 (Foto Física) | 1 (+ Saneamento) | 2 (+ S/P & CME) | 3 (+ Justif. Aceitas)
+  let currentInvIdForLayer = '';
+  let postInventory = null;
+  let l1RevertedSet = new Set();
+  let l1ReclassifiedFoundSet = new Set();
+  let l1AddedMap = new Map();
+  let l2SpByRealMap = new Map();
+  let l2SpSesaOnlyMap = new Map();
+  let l2SpBySpCodeMap = new Map();
+  let l2CmeMap = new Map();
+  let cmeData = null;
+  let postExportColsRegistered = false;
+
   let includeInstrumentais = false;
   let sesaFilter = 'all'; // all | C | P | N | sesa_only
   let selectedSector = '';
-  let statusFilter = 'all'; // all | pending | found | missing | notag | sesa_only
+  let statusFilter = 'all'; // all | pending | found | missing | conciliado_sp | conferido_cme | justif_aceita | notag | notag_absorbed | sesa_only
   let sectorSort = 'pct_asc';
   let sectorSearch = '';
   let selectedCodigo = '';
@@ -1247,6 +1261,7 @@ const DashboardRenderer = (() => {
       typeof apiData.justifAcceptedCsv === 'string' ? hashStr(apiData.justifAcceptedCsv) : '',
       typeof apiData.justifReturnedCsv === 'string' ? hashStr(apiData.justifReturnedCsv) : '',
       apiData.justifSummary ? `${apiData.justifSummary.status || ''}|${apiData.justifSummary.totalActive || 0}|${apiData.justifSummary.pendente || 0}|${apiData.justifSummary.aceita || 0}|${apiData.justifSummary.devolvida || 0}|${apiData.justifSummary.locatedAfterJustif || 0}` : '',
+      apiData.postInventory ? hashStr(JSON.stringify(apiData.postInventory)) : '',
       hashList(apiData.noTagItems, (x) =>
         `${x?.tempCode || ''}|${x?.setor || ''}|${x?.descricao || ''}|${x?.conservacao || ''}|${x?.observacao || ''}|${x?.worker || ''}|${x?.datetime || ''}|${x?.sessionCode || ''}`
       ),
@@ -1274,13 +1289,14 @@ const DashboardRenderer = (() => {
   function onInstLoaded() {
     instSorted = sortAssetsBySectorAndPlaqueta(INST_BASE);
     sectorStatsCache = null;
-    if (lastApiData && includeInstrumentais) renderAll();
-    else if (typeof DashboardExporter !== 'undefined' && DashboardExporter.isOpen()) {
+    if (lastApiData && (includeInstrumentais || l2CmeMap.size > 0 || (instFoundSet.size + instDivergentSet.size + instMissingSet.size) > 0)) {
+      renderAll();
+    } else if (typeof DashboardExporter !== 'undefined' && DashboardExporter.isOpen()) {
       DashboardExporter.refreshPreviewOnly();
     }
   }
 
-  function getItemStatus(codStr, isInst = false) {
+  function getPhysicalStatus(codStr, isInst = false) {
     if (isInst) {
       if (instFoundSet.has(codStr)) return 'found';
       if (instDivergentSet.has(codStr)) return 'divergent';
@@ -1296,10 +1312,66 @@ const DashboardRenderer = (() => {
     return 'pending';
   }
 
+  function getEffectiveStatus(codStr, isInst = false, layer = activeLayer) {
+    const phys = getPhysicalStatus(codStr, isInst);
+    if (layer <= 0) return phys;
+    if (l1RevertedSet.has(codStr)) return 'pending';
+    if (phys === 'divergent' && l1ReclassifiedFoundSet.has(codStr)) return 'found';
+    if (phys === 'found' || phys === 'divergent') return phys;
+    if (l1AddedMap.has(codStr)) return 'saneado_c1';
+    if (layer >= 2) {
+      if (l2SpByRealMap.has(codStr)) return 'conciliado_sp';
+      if (l2CmeMap.has(codStr)) return 'conferido_cme';
+    }
+    if (layer >= 3 && justifAcceptedSet.has(codStr)) return 'justif_aceita';
+    return phys;
+  }
+
+  function getItemStatus(codStr, isInst = false) {
+    return getEffectiveStatus(codStr, isInst, activeLayer);
+  }
+
+  function isResolvedStatus(st) {
+    return (
+      st === 'found' ||
+      st === 'divergent' ||
+      st === 'saneado_c1' ||
+      st === 'conciliado_sp' ||
+      st === 'conferido_cme' ||
+      st === 'justif_aceita'
+    );
+  }
+
+  function isSesaOnlyPhysicallyFound(codStr) {
+    return sesaOnlyFoundSet.has(String(codStr));
+  }
+
+  function getSesaOnlyStatus(codStr, layer = activeLayer) {
+    const cod = String(codStr || '');
+    if (sesaOnlyFoundSet.has(cod)) return 'sesa_only';
+    if (layer >= 1 && l1AddedMap.has(cod)) return 'saneado_c1';
+    if (layer >= 2 && l2SpSesaOnlyMap.has(cod)) return 'conciliado_sp';
+    if (layer >= 3 && justifAcceptedSet.has(cod)) return 'justif_aceita';
+    return 'sesa_only_pend';
+  }
+
+  function isSesaOnlyFound(codStr, layer = activeLayer) {
+    return getSesaOnlyStatus(codStr, layer) !== 'sesa_only_pend';
+  }
+
+  function isSpAbsorbed(spCode, layer = activeLayer) {
+    return layer >= 2 && l2SpBySpCodeMap.has(String(spCode || '').trim());
+  }
+
   function getStatusText(st) {
     if (st === 'notag') return 'Sem Plaqueta (Sobra Física)';
+    if (st === 'notag_absorbed') return 'Sem Plaqueta Absorvida (Vinculada)';
     if (st === 'sesa_only') return 'Só na SESA (Localizado)';
     if (st === 'sesa_only_pend') return 'Só na SESA (Pendente)';
+    if (st === 'saneado_c1') return 'Localizado (Saneado C1)';
+    if (st === 'conciliado_sp') return 'Conciliado (Sem Plaqueta)';
+    if (st === 'conferido_cme') return 'Conferido Nominal (CME)';
+    if (st === 'justif_aceita') return 'Justificado Aceito (C3)';
     if (st === 'found') return 'Conferido';
     if (st === 'divergent') return 'Com divergência';
     if (st === 'missing') return 'Não localizado';
@@ -1308,7 +1380,12 @@ const DashboardRenderer = (() => {
 
   function getStatusPillClass(st) {
     if (st === 'notag') return 'info';
+    if (st === 'notag_absorbed') return 'pos-absorbed';
     if (st === 'sesa_only' || st === 'sesa_only_pend') return 'sesa-only';
+    if (st === 'saneado_c1') return 'pos-c1';
+    if (st === 'conciliado_sp') return 'pos-sp';
+    if (st === 'conferido_cme') return 'pos-cme';
+    if (st === 'justif_aceita') return 'pos-justif';
     if (st === 'found') return 'ok';
     if (st === 'divergent' || st === 'missing') return 'warn';
     return 'err';
@@ -1356,6 +1433,76 @@ const DashboardRenderer = (() => {
     $('dashSessionInfo').textContent = `${invLabel}${sessInfo}${countInfo} · Gestor: ${inv.managerName || '—'} · ${timeInfo}`;
   }
 
+  function parsePostInventory(pi) {
+    postInventory = (pi && typeof pi === 'object') ? pi : null;
+    l1RevertedSet = parseCodeSet(pi?.l1RevertedCsv);
+    l1ReclassifiedFoundSet = parseCodeSet(pi?.l1ReclassifiedFoundCsv);
+    l1AddedMap = new Map();
+    l2SpByRealMap = new Map();
+    l2SpSesaOnlyMap = new Map();
+    l2SpBySpCodeMap = new Map();
+    l2CmeMap = new Map();
+    cmeData = (pi && pi.cme && typeof pi.cme === 'object') ? pi.cme : null;
+
+    if (!pi) return;
+
+    const f1 = Array.isArray(pi.l1AddedFields) ? pi.l1AddedFields : [];
+    const idx1 = (name, fb) => { const i = f1.indexOf(name); return i >= 0 ? i : fb; };
+    for (const r of (Array.isArray(pi.l1AddedRows) ? pi.l1AddedRows : [])) {
+      const cod = String(r?.[idx1('CODIGO', 0)] ?? '').trim();
+      if (!cod) continue;
+      l1AddedMap.set(cod, {
+        codigo: cod,
+        ajusteId: String(r[idx1('AJUSTE_ID', 1)] ?? '').trim(),
+        camada: String(r[idx1('CAMADA', 2)] ?? 'C1').trim() || 'C1',
+        tipoAjuste: String(r[idx1('TIPO_AJUSTE', 3)] ?? '').trim(),
+        setorEncontrado: String(r[idx1('SETOR_ENCONTRADO', 4)] ?? '').trim(),
+        estadoConservacao: String(r[idx1('ESTADO_CONSERVACAO', 5)] ?? '').trim(),
+        eventIdEstorno: String(r[idx1('EVENT_ID_ESTORNO', 6)] ?? '').trim(),
+        obs: String(r[idx1('OBS', 7)] ?? '').trim()
+      });
+    }
+
+    const f2sp = Array.isArray(pi.l2SpFields) ? pi.l2SpFields : [];
+    const idx2sp = (name, fb) => { const i = f2sp.indexOf(name); return i >= 0 ? i : fb; };
+    for (const r of (Array.isArray(pi.l2SpRows) ? pi.l2SpRows : [])) {
+      const codReal = String(r?.[idx2sp('CODIGO_REAL', 0)] ?? '').trim();
+      if (!codReal) continue;
+      const codSp = String(r[idx2sp('CODIGO_SP', 1)] ?? '').trim();
+      const isSesaOnly = Boolean(r[idx2sp('IS_SESA_ONLY', 7)]) || codReal.toUpperCase().startsWith('SESA-');
+      const rec = {
+        codigoReal: codReal,
+        codigoSp: codSp,
+        ajusteId: String(r[idx2sp('AJUSTE_ID', 2)] ?? '').trim(),
+        camada: String(r[idx2sp('CAMADA', 3)] ?? 'C2').trim() || 'C2',
+        setorEncontrado: String(r[idx2sp('SETOR_ENCONTRADO', 4)] ?? '').trim(),
+        estadoConservacao: String(r[idx2sp('ESTADO_CONSERVACAO', 5)] ?? '').trim(),
+        nivelConfianca: String(r[idx2sp('NIVEL_CONFIANCA', 6)] ?? '').trim(),
+        isSesaOnly,
+        obs: String(r[idx2sp('OBS', 8)] ?? '').trim()
+      };
+      if (isSesaOnly) l2SpSesaOnlyMap.set(codReal, rec);
+      else l2SpByRealMap.set(codReal, rec);
+      if (codSp) l2SpBySpCodeMap.set(codSp, rec);
+    }
+
+    const f2c = Array.isArray(pi.l2CmeFields) ? pi.l2CmeFields : [];
+    const idx2c = (name, fb) => { const i = f2c.indexOf(name); return i >= 0 ? i : fb; };
+    for (const r of (Array.isArray(pi.l2CmeRows) ? pi.l2CmeRows : [])) {
+      const codReal = String(r?.[idx2c('CODIGO_REAL', 0)] ?? '').trim();
+      if (!codReal) continue;
+      l2CmeMap.set(codReal, {
+        codigoReal: codReal,
+        ajusteId: String(r[idx2c('AJUSTE_ID', 1)] ?? '').trim(),
+        camada: String(r[idx2c('CAMADA', 2)] ?? 'CME').trim() || 'CME',
+        setorEncontrado: String(r[idx2c('SETOR_ENCONTRADO', 3)] ?? '').trim(),
+        estadoConservacao: String(r[idx2c('ESTADO_CONSERVACAO', 4)] ?? '').trim(),
+        statusValidacao: String(r[idx2c('STATUS_VALIDACAO', 5)] ?? '').trim(),
+        obs: String(r[idx2c('OBS', 6)] ?? '').trim()
+      });
+    }
+  }
+
   function applyData(apiData) {
     const nextSig = computeDataSig(apiData);
     lastApiData = apiData;
@@ -1376,7 +1523,13 @@ const DashboardRenderer = (() => {
     justifPendingSet = parseCodeSet(apiData.justifPendingCsv);
     justifAcceptedSet = parseCodeSet(apiData.justifAcceptedCsv);
     justifReturnedSet = parseCodeSet(apiData.justifReturnedCsv);
+    parsePostInventory(apiData.postInventory);
+
     const nextInvId = String(apiData?.inventory?.inventarioId || '').trim().toUpperCase();
+    if (nextInvId && nextInvId !== currentInvIdForLayer) {
+      currentInvIdForLayer = nextInvId;
+      activeLayer = 0;
+    }
     if (nextInvId && nextInvId !== justifDetailsInvId) {
       justifDetailsMap = new Map();
       justifDetailsInvId = nextInvId;
@@ -1395,13 +1548,368 @@ const DashboardRenderer = (() => {
       SESSION_CODE: String(x.sessionCode || '').trim()
     }));
 
-    const hasInstActivity = (instFoundSet.size + instDivergentSet.size + instMissingSet.size) > 0;
+    const hasInstActivity = (instFoundSet.size + instDivergentSet.size + instMissingSet.size + l2CmeMap.size) > 0;
     if (hasInstActivity && !instLoaded) {
       ensureInstrumentaisLoaded().catch(() => {});
     }
 
     renderAll();
     return true;
+  }
+
+  function getLayerActionCounts() {
+    const lc = postInventory?.layerCounts || {};
+    const c1 = l1AddedMap.size + l1RevertedSet.size + l1ReclassifiedFoundSet.size + Number(lc.l1ConflictsCleared || 0);
+    const c2 = l2SpByRealMap.size + l2SpSesaOnlyMap.size + l2CmeMap.size;
+    let c3 = 0;
+    justifAcceptedSet.forEach((cod) => {
+      if (getEffectiveStatus(cod, false, 2) === 'pending' || getEffectiveStatus(cod, false, 2) === 'missing') {
+        if (!l2CmeMap.has(cod) && !l2SpSesaOnlyMap.has(cod) && !sesaOnlyFoundSet.has(cod)) c3++;
+      }
+    });
+    if (c3 === 0 && Number(lc.l3JustifAccepted || 0) > 0) c3 = Number(lc.l3JustifAccepted || 0);
+    return { c1, c2, c3, pendingVal: Number(lc.pendingValidation || 0) };
+  }
+
+  function renderLayerSelector() {
+    const bar = $('dashLayerBar');
+    if (!bar) return;
+    const { c1, c2, c3, pendingVal } = getLayerActionCounts();
+    if ($('layerCnt1')) $('layerCnt1').textContent = c1.toLocaleString('pt-BR');
+    if ($('layerCnt2')) $('layerCnt2').textContent = c2.toLocaleString('pt-BR');
+    if ($('layerCnt3')) $('layerCnt3').textContent = c3.toLocaleString('pt-BR');
+
+    bar.querySelectorAll('[data-layer]').forEach((btn) => {
+      const l = Number(btn.dataset.layer || 0);
+      const cnt = l === 1 ? c1 : (l === 2 ? c2 : (l === 3 ? c3 : 1));
+      btn.disabled = l > 0 && cnt === 0;
+      btn.classList.toggle('active', activeLayer === l);
+      btn.setAttribute('aria-pressed', activeLayer === l ? 'true' : 'false');
+    });
+
+    const govEl = $('dashLayerGovNote');
+    if (govEl) {
+      if (pendingVal > 0) {
+        govEl.textContent = `⏳ ${pendingVal.toLocaleString('pt-BR')} ajuste(s) pendente(s) na planilha (não somados)`;
+        govEl.classList.remove('hidden');
+      } else {
+        govEl.textContent = '';
+        govEl.classList.add('hidden');
+      }
+    }
+  }
+
+  function computeWaterfallMetrics() {
+    const regExtMap = new Map();
+    for (const a of catalogSorted) {
+      if (a.SESA_STATUS !== 'C') continue;
+      const key = getSesaDedupKey(a);
+      let entry = regExtMap.get(key);
+      if (!entry) {
+        entry = { val: Number(a.VALOR_BRUTO || 0) || 0, r0: false, r1: false, r2: false, r3: false };
+        regExtMap.set(key, entry);
+      }
+      const cod = String(a.CODIGO);
+      if (isResolvedStatus(getEffectiveStatus(cod, false, 0))) entry.r0 = true;
+      if (isResolvedStatus(getEffectiveStatus(cod, false, 1))) entry.r1 = true;
+      if (isResolvedStatus(getEffectiveStatus(cod, false, 2))) entry.r2 = true;
+      if (isResolvedStatus(getEffectiveStatus(cod, false, 3))) entry.r3 = true;
+    }
+
+    let regBaseCount = 0;
+    let regBaseVal = 0;
+    const regC = [0, 0, 0, 0];
+    const regV = [0, 0, 0, 0];
+    regExtMap.forEach((e) => {
+      regBaseCount++;
+      regBaseVal += e.val;
+      if (e.r0) { regC[0]++; regV[0] += e.val; }
+      if (e.r1) { regC[1]++; regV[1] += e.val; }
+      if (e.r2) { regC[2]++; regV[2] += e.val; }
+      if (e.r3) { regC[3]++; regV[3] += e.val; }
+    });
+
+    const instExtMap = new Map();
+    if (instSorted.length > 0) {
+      for (const a of instSorted) {
+        if (a.SESA_STATUS !== 'C') continue;
+        const key = getSesaDedupKey(a);
+        let entry = instExtMap.get(key);
+        if (!entry) {
+          entry = { val: Number(a.VALOR_BRUTO || 0) || 0, r0: false, r2: false };
+          instExtMap.set(key, entry);
+        }
+        const cod = String(a.CODIGO);
+        if (isResolvedStatus(getEffectiveStatus(cod, true, 0))) entry.r0 = true;
+        if (isResolvedStatus(getEffectiveStatus(cod, true, 2))) entry.r2 = true;
+      }
+    }
+
+    let instBaseCount = 0;
+    let instBaseVal = 0;
+    let instC0 = 0, instV0 = 0, instC2 = 0, instV2 = 0;
+    if (instExtMap.size > 0) {
+      instExtMap.forEach((e) => {
+        instBaseCount++;
+        instBaseVal += e.val;
+        if (e.r0) { instC0++; instV0 += e.val; }
+        if (e.r2) { instC2++; instV2 += e.val; }
+      });
+    } else if (CATALOG_META) {
+      instBaseCount = Math.max(0, Number(CATALOG_META.sesaExtravioUnicos || 0) - Number(CATALOG_META.sesaExtravioRegularesUnicos || 0));
+      instBaseVal = Math.max(0, Number(CATALOG_META.sesaExtravioValorBruto || 0) - Number(CATALOG_META.sesaExtravioRegularesValorBruto || 0));
+    }
+
+    return {
+      regBaseCount,
+      regBaseVal,
+      regC,
+      regV,
+      instBaseCount,
+      instBaseVal,
+      instC0,
+      instV0,
+      instC2,
+      instV2,
+      hasInstDelta: instC2 > instC0 || l2CmeMap.size > 0
+    };
+  }
+
+  function renderWaterfallPanel() {
+    const card = $('dashWaterfallCard');
+    const body = $('dashWaterfallBody');
+    if (!card || !body || !catalogSorted.length) return;
+    const { c1, c2, c3 } = getLayerActionCounts();
+    const hasAnyLayerData = (c1 + c2 + c3) > 0 || Boolean(cmeData?.rows?.length);
+    if (!hasAnyLayerData) {
+      card.classList.add('hidden');
+      body.innerHTML = '';
+      return;
+    }
+
+    const wf = computeWaterfallMetrics();
+    const brl = (v) => Number(v || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+    const pctStr = (v, b) => (b > 0 ? ((v / b) * 100).toFixed(2).replace('.', ',') + '%' : '0,00%');
+    const fmtDeltaQ = (d) => d === 0 ? '' : `<span class="wf-delta ${d < 0 ? 'neg' : ''}">(${d > 0 ? '+' : ''}${d.toLocaleString('pt-BR')})</span>`;
+    const fmtDeltaV = (d) => Math.abs(d) < 0.01 ? '' : `<span class="wf-delta ${d < 0 ? 'neg' : ''}">(${d > 0 ? '+' : ''}${brl(d)})</span>`;
+
+    if ($('dashWaterfallScopeTag')) {
+      $('dashWaterfallScopeTag').textContent =
+        `Regulares MV: ${wf.regBaseCount.toLocaleString('pt-BR')} únicos · ${brl(wf.regBaseVal)}`;
+    }
+
+    const stepNames = [
+      'Camada 0 · Foto Física Fechada',
+      'Camada 1 · + Saneamento Técnico',
+      'Camada 2 · + Vínculos S/P (Regulares)',
+      'Camada 3 · + Justificativas Aceitas'
+    ];
+    const rowsHtml = [];
+    for (let l = 0; l <= 3; l++) {
+      const q = wf.regC[l];
+      const v = wf.regV[l];
+      const dQ = l === 0 ? 0 : (q - wf.regC[l - 1]);
+      const dV = l === 0 ? 0 : (v - wf.regV[l - 1]);
+      const isActive = activeLayer === l;
+      rowsHtml.push(`<tr class="wf-row ${isActive ? 'active' : ''}" data-wf-layer="${l}">
+        <td>${safe(stepNames[l])}</td>
+        <td class="num">${q.toLocaleString('pt-BR')} ${fmtDeltaQ(dQ)}</td>
+        <td class="num">${brl(v)} ${fmtDeltaV(dV)}</td>
+        <td class="num">${pctStr(v, wf.regBaseVal)}</td>
+      </tr>`);
+    }
+
+    const openQ = Math.max(0, wf.regBaseCount - wf.regC[3]);
+    const openV = Math.max(0, wf.regBaseVal - wf.regV[3]);
+    rowsHtml.push(`<tr class="wf-row-open">
+      <td>Saldo em Aberto (Regulares MV pós-C3)</td>
+      <td class="num">${openQ.toLocaleString('pt-BR')}</td>
+      <td class="num">${brl(openV)}</td>
+      <td class="num">${pctStr(openV, wf.regBaseVal)}</td>
+    </tr>`);
+
+    if (wf.hasInstDelta) {
+      const instLoadWarn = instSorted.length === 0 ? ' (carregando valores R$...)' : '';
+      const dInstQ = wf.instC2 - wf.instC0;
+      const dInstV = wf.instV2 - wf.instV0;
+      rowsHtml.push(`<tr class="wf-row-sub">
+        <td>+ Instrumentais CME Nominais (Extravio · escopo separado)${safe(instLoadWarn)}</td>
+        <td class="num">${wf.instC2.toLocaleString('pt-BR')} ${fmtDeltaQ(dInstQ)}</td>
+        <td class="num">${brl(wf.instV2)} ${fmtDeltaV(dInstV)}</td>
+        <td class="num">${pctStr(wf.instV2, wf.instBaseVal)}</td>
+      </tr>`);
+
+      const globalBaseV = wf.regBaseVal + wf.instBaseVal;
+      const activeRegIdx = Math.min(3, Math.max(0, activeLayer));
+      const globalRecQ = wf.regC[activeRegIdx] + (activeLayer >= 2 ? wf.instC2 : wf.instC0);
+      const globalRecV = wf.regV[activeRegIdx] + (activeLayer >= 2 ? wf.instV2 : wf.instV0);
+      rowsHtml.push(`<tr class="wf-row-global">
+        <td>Subtotal Global Extravio SESA (Regulares C${activeRegIdx} + Instrumentais CME)</td>
+        <td class="num">${globalRecQ.toLocaleString('pt-BR')} / ${(wf.regBaseCount + wf.instBaseCount).toLocaleString('pt-BR')}</td>
+        <td class="num">${brl(globalRecV)}</td>
+        <td class="num">${pctStr(globalRecV, globalBaseV)}</td>
+      </tr>`);
+    }
+
+    body.innerHTML = `<table class="waterfall-table">
+      <thead>
+        <tr>
+          <th>Camada / Segmento SESA</th>
+          <th class="num">Extravio (Únicos)</th>
+          <th class="num">Valor Recuperado</th>
+          <th class="num">% s/ Base Extravio</th>
+        </tr>
+      </thead>
+      <tbody>${rowsHtml.join('')}</tbody>
+    </table>`;
+    card.classList.remove('hidden');
+  }
+
+  function renderCmeSection() {
+    const sec = $('dashCmeSection');
+    const kpisEl = $('dashCmeKpis');
+    const tblEl = $('dashCmeTableBody');
+    const badgeEl = $('cmeCovBadge');
+    if (!sec || !kpisEl || !tblEl) return;
+
+    const rows = Array.isArray(cmeData?.rows) ? cmeData.rows : [];
+    const tot = cmeData?.totals || null;
+    const nom = cmeData?.nominalStats || null;
+
+    if (rows.length === 0 && l2CmeMap.size === 0 && !nom?.p1Total && !nom?.p2Total) {
+      sec.classList.add('hidden');
+      return;
+    }
+
+    const brl = (v) => Number(v || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+    const f = Array.isArray(cmeData?.fields) ? cmeData.fields : [];
+    const idx = (name, fb) => { const i = f.indexOf(name); return i >= 0 ? i : fb; };
+
+    const fisUn = Number(tot?.fisicoUnid || 0);
+    const pac = Number(tot?.pacotes || 0);
+    const mvUn = Number(tot?.mvUnid || 0);
+    const sesaUn = Number(tot?.sesaUnicos || 0);
+    const cobPct = Number(tot?.pctCob || 0) * 100;
+    const valBruto = Number(tot?.valBruto || 0);
+    const valLiq = Number(tot?.valLiq || 0);
+    const valExt = Number(tot?.valExt || 0);
+    const peqVal = Number(tot?.qtdPeqValor || 0);
+    const imobVal = Number(tot?.qtdImob || 0);
+
+    const p1App = Number(nom?.p1Approved || 0);
+    const p1Tot = Number(nom?.p1Total || 0);
+    const p2App = Number(nom?.p2Approved || 0);
+    const p2Tot = Number(nom?.p2Total || 0);
+    const fieldInst = Number(nom?.fieldFoundInst || 0);
+
+    if (badgeEl) {
+      badgeEl.textContent = tot
+        ? `Cobertura Física CME: ${cobPct.toFixed(1).replace('.', ',')}% s/ SESA (${fisUn.toLocaleString('pt-BR')} un.)`
+        : `Nominais CME aprovados: ${l2CmeMap.size.toLocaleString('pt-BR')}`;
+    }
+
+    let cmeApprovedVal = 0;
+    if (instSorted.length > 0 && l2CmeMap.size > 0) {
+      for (const a of instSorted) {
+        if (l2CmeMap.has(String(a.CODIGO))) cmeApprovedVal += Number(a.VALOR_BRUTO || 0) || 0;
+      }
+    }
+
+    const vrteMain = peqVal > 0
+      ? `${peqVal.toLocaleString('pt-BR')} < 80 VRTE`
+      : 'Lei ES nº 6.265-R';
+    const vrteSub = peqVal > 0
+      ? `${imobVal.toLocaleString('pt-BR')} Imobilizados · Baixa em lote < 80 VRTE`
+      : 'Baixa/reclassificação em lote (< 80 VRTE) + Exaustão 2012–2014';
+
+    kpisEl.innerHTML = `
+      <div class="cme-kpi">
+        <span>Físico CME × MV × SESA</span>
+        <b>${tot ? fisUn.toLocaleString('pt-BR') + ' un.' : '—'}</b>
+        <small>${tot ? `${pac.toLocaleString('pt-BR')} pacotes · MV: ${mvUn.toLocaleString('pt-BR')} · SESA: ${sesaUn.toLocaleString('pt-BR')} únicos` : 'Aguardando CONCILIACAO_CME'}</small>
+      </div>
+      <div class="cme-kpi" style="border-color:#a5b4fc;background:#eef2ff">
+        <span>Conferência Nominal P1 / P2</span>
+        <b>${(p1App + p2App).toLocaleString('pt-BR')} / ${(p1Tot + p2Tot).toLocaleString('pt-BR')}</b>
+        <small>P1: ${p1App}/${p1Tot} · P2: ${p2App}/${p2Tot} · +${fieldInst} campo${cmeApprovedVal > 0 ? ` (${brl(cmeApprovedVal)})` : ''}</small>
+      </div>
+      <div class="cme-kpi" style="border-color:#86efac;background:#f0fdf4">
+        <span>Subsídio 80 VRTE &amp; Onda Zero</span>
+        <b>${safe(vrteMain)}</b>
+        <small>${safe(vrteSub)}</small>
+      </div>
+      <div class="cme-kpi">
+        <span>Materialidade SESA CME</span>
+        <b>${tot ? brl(valLiq) : '—'}</b>
+        <small>${tot ? `Líquido · Bruto: ${brl(valBruto)} · Extravio: ${brl(valExt)}` : 'Valores SESA na CONCILIACAO_CME'}</small>
+      </div>`;
+
+    if (rows.length > 0) {
+      const iFam = idx('FAMILIA', 0);
+      const iPac = idx('QTD_PACOTES', 1);
+      const iFis = idx('FISICO_UNID', 2);
+      const iMv = idx('MV_UNID', 3);
+      const iSesa = idx('SESA_UNICOS', 4);
+      const iSaldo = idx('SALDO_SESA', 5);
+      const iPct = idx('PCT_COB', 6);
+      const iBr = idx('VAL_BRUTO', 7);
+      const iLq = idx('VAL_LIQ', 8);
+      const iEnq = idx('ENQUADRAMENTO', 10);
+
+      const trs = rows.map((r) => {
+        const p = Number(r[iPct] || 0) * 100;
+        const saldo = Number(r[iSaldo] || 0);
+        return `<tr>
+          <td>${safe(r[iFam])}</td>
+          <td class="num">${Number(r[iPac] || 0).toLocaleString('pt-BR')}</td>
+          <td class="num">${Number(r[iFis] || 0).toLocaleString('pt-BR')}</td>
+          <td class="num">${Number(r[iMv] || 0).toLocaleString('pt-BR')}</td>
+          <td class="num">${Number(r[iSesa] || 0).toLocaleString('pt-BR')}</td>
+          <td class="num">${saldo >= 0 ? '+' : ''}${saldo.toLocaleString('pt-BR')}</td>
+          <td class="num">${p.toFixed(1).replace('.', ',')}%</td>
+          <td class="num">${brl(r[iBr])}</td>
+          <td class="num">${brl(r[iLq])}</td>
+          <td>${safe(r[iEnq])}</td>
+        </tr>`;
+      }).join('');
+
+      const totRow = tot ? `<tr class="cme-total-row">
+        <td>TOTAL 18 FAMÍLIAS</td>
+        <td class="num">${pac.toLocaleString('pt-BR')}</td>
+        <td class="num">${fisUn.toLocaleString('pt-BR')}</td>
+        <td class="num">${mvUn.toLocaleString('pt-BR')}</td>
+        <td class="num">${sesaUn.toLocaleString('pt-BR')}</td>
+        <td class="num">${tot.saldoSesa >= 0 ? '+' : ''}${Number(tot.saldoSesa || 0).toLocaleString('pt-BR')}</td>
+        <td class="num">${cobPct.toFixed(1).replace('.', ',')}%</td>
+        <td class="num">${brl(valBruto)}</td>
+        <td class="num">${brl(valLiq)}</td>
+        <td>Cobertura Global CME</td>
+      </tr>` : '';
+
+      tblEl.innerHTML = `<table class="cme-table">
+        <thead>
+          <tr>
+            <th>Família Cirúrgica</th>
+            <th class="num">Pacotes</th>
+            <th class="num">Físico CME</th>
+            <th class="num">MV</th>
+            <th class="num">SESA Ún.</th>
+            <th class="num">Saldo SESA</th>
+            <th class="num">% Cob.</th>
+            <th class="num">Bruto SESA</th>
+            <th class="num">Líquido SESA</th>
+            <th>Enquadramento</th>
+          </tr>
+        </thead>
+        <tbody>${trs}${totRow}</tbody>
+      </table>`;
+      if ($('dashCmeDetails')) $('dashCmeDetails').classList.remove('hidden');
+    } else if ($('dashCmeDetails')) {
+      tblEl.innerHTML = '';
+      $('dashCmeDetails').classList.add('hidden');
+    }
+
+    sec.classList.remove('hidden');
   }
 
   function renderSesaPanel() {
@@ -1417,7 +1925,7 @@ const DashboardRenderer = (() => {
     for (const a of scopeList) {
       const cod = String(a.CODIGO);
       const st = getItemStatus(cod, a._source === 'inst');
-      const isLocated = (st === 'found' || st === 'divergent');
+      const isLocated = isResolvedStatus(st);
 
       if (a.SESA_STATUS === 'N') {
         mvOnlyBase++;
@@ -1449,14 +1957,22 @@ const DashboardRenderer = (() => {
     });
 
     const sesaOnlyBase = SESA_ONLY.length || Number(CATALOG_META?.sesaOnlyTotal || 309);
-    const sesaOnlyFound = sesaOnlyFoundSet.size;
+    let sesaOnlyFound = 0;
+    if (SESA_ONLY.length > 0) {
+      for (const a of SESA_ONLY) {
+        if (isSesaOnlyFound(String(a.CODIGO), activeLayer)) sesaOnlyFound++;
+      }
+    } else {
+      sesaOnlyFound = sesaOnlyFoundSet.size;
+    }
     const extPct = extBase > 0 ? Math.round((extFound / extBase) * 1000) / 10 : 0;
 
     const brl = (v) => Number(v || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
     $('dashSesaExtPct').textContent = `${extPct.toLocaleString('pt-BR')}%`;
     $('dashSesaExtFill').style.width = `${Math.min(100, Math.max(0, extPct))}%`;
+    const layerTag = activeLayer > 0 ? ` · Camada ${activeLayer}` : '';
     $('dashSesaExtHeadline').textContent =
-      `Extravio recuperado: ${extFound.toLocaleString('pt-BR')} / ${extBase.toLocaleString('pt-BR')} (${brl(extValFound)} de ${brl(extValBase)})`;
+      `Extravio recuperado: ${extFound.toLocaleString('pt-BR')} / ${extBase.toLocaleString('pt-BR')} (${brl(extValFound)} de ${brl(extValBase)})${layerTag}`;
 
     $('dashQPat').textContent = `${patFound.toLocaleString('pt-BR')} / ${patBase.toLocaleString('pt-BR')}`;
     $('dashQPatSub').textContent = `${(patBase - patFound).toLocaleString('pt-BR')} pendentes`;
@@ -1473,6 +1989,7 @@ const DashboardRenderer = (() => {
     const t = lastApiData.totals || {};
 
     renderSessionBanner(lastApiData);
+    renderLayerSelector();
 
     const activeList = getActiveOfficialList();
     let dispTotalBase = Number(t.totalBase || BASE.length || 0);
@@ -1482,20 +1999,25 @@ const DashboardRenderer = (() => {
     let dispMissing = Number(t.totalMissing || 0);
     let dispPending = Number(t.totalPending || 0);
     let dispPct = Number(t.pctConcluido || 0);
+    let cntC1 = 0, cntSp = 0, cntCme = 0, cntJustifAcc = 0, cntPhys = 0;
 
     if (activeList.length > 0) {
       let conf = 0, div = 0, miss = 0, pend = 0;
       for (const a of activeList) {
         const st = getItemStatus(String(a.CODIGO), a._source === 'inst');
-        if (st === 'found') conf++;
-        else if (st === 'divergent') div++;
+        if (st === 'found') { conf++; cntPhys++; }
+        else if (st === 'divergent') { div++; cntPhys++; }
+        else if (st === 'saneado_c1') cntC1++;
+        else if (st === 'conciliado_sp') cntSp++;
+        else if (st === 'conferido_cme') cntCme++;
+        else if (st === 'justif_aceita') cntJustifAcc++;
         else if (st === 'missing') miss++;
         else pend++;
       }
       dispTotalBase = activeList.length;
-      dispConferido = conf;
+      dispConferido = conf + cntC1;
       dispDivergente = div;
-      dispCounted = conf + div;
+      dispCounted = conf + div + cntC1 + cntSp + cntCme + cntJustifAcc;
       dispMissing = miss;
       dispPending = pend;
       const done = dispCounted + miss;
@@ -1513,16 +2035,35 @@ const DashboardRenderer = (() => {
     $('dashActiveWorkers').textContent = Number(t.activeWorkers || 0).toLocaleString('pt-BR');
     $('dashConferido').textContent = dispConferido.toLocaleString('pt-BR');
 
+    const brkEl = $('dashLayerBreakdown');
+    if (brkEl) {
+      if (activeLayer > 0 && (cntC1 + cntSp + cntCme + cntJustifAcc + l1RevertedSet.size + l1ReclassifiedFoundSet.size) > 0) {
+        const parts = [`Achado físico: ${cntPhys.toLocaleString('pt-BR')}`];
+        if (cntC1 > 0) parts.push(`Saneado C1: +${cntC1.toLocaleString('pt-BR')}`);
+        if (l1RevertedSet.size > 0) parts.push(`Estornados C1: -${l1RevertedSet.size.toLocaleString('pt-BR')}`);
+        if (cntSp > 0) parts.push(`Concil. S/P: +${cntSp.toLocaleString('pt-BR')}`);
+        if (cntCme > 0) parts.push(`Nominal CME: +${cntCme.toLocaleString('pt-BR')}`);
+        if (cntJustifAcc > 0) parts.push(`Justif. Aceita: +${cntJustifAcc.toLocaleString('pt-BR')}`);
+        brkEl.textContent = `Camada ${activeLayer}: ${parts.join(' · ')}`;
+        brkEl.classList.remove('hidden');
+      } else {
+        brkEl.textContent = '';
+        brkEl.classList.add('hidden');
+      }
+    }
+
     const rec = Array.isArray(lastApiData.recentActivity) ? lastApiData.recentActivity : [];
     $('dashRecent').innerHTML = rec.length ? rec.map((x) => `<div class="asset">
       <strong>${safe(x.plaqueta)} · ${safe(x.bem)}</strong>
       <small>${safe(x.status)} · ${safe(x.foundSector)} · ${safe(x.foundLocality)} · ${safe(x.worker || '—')} · ${safe(x.datetime)}</small>
     </div>`).join('') : 'Nenhuma conferência registrada neste inventário.';
 
+    renderWaterfallPanel();
     renderSesaPanel();
     renderJustifSummaryBar();
     renderSectors();
     renderCanvas();
+    renderCmeSection();
     if (selectedCodigo) showAssetDetailByCodigo(selectedCodigo, false);
     if (catalogSorted.length > 0) hasRendered = true;
     if (typeof DashboardExporter !== 'undefined' && DashboardExporter.isOpen()) {
@@ -1664,12 +2205,12 @@ const DashboardRenderer = (() => {
       const s = a.SETOR || 'SEM SETOR';
       let stObj = map.get(s);
       if (!stObj) {
-        stObj = { setor: s, _q: normalizeSearchText(s), total: 0, found: 0, missing: 0, pending: 0, noTag: 0 };
+        stObj = { setor: s, _q: normalizeSearchText(s), total: 0, found: 0, missing: 0, pending: 0, noTag: 0, noTagAbsorbed: 0 };
         map.set(s, stObj);
       }
       stObj.total++;
       const st = getItemStatus(String(a.CODIGO), a._source === 'inst');
-      if (st === 'found' || st === 'divergent') stObj.found++;
+      if (isResolvedStatus(st)) stObj.found++;
       else if (st === 'missing') stObj.missing++;
       else stObj.pending++;
     }
@@ -1677,10 +2218,11 @@ const DashboardRenderer = (() => {
       const s = nt.SETOR || 'SEM SETOR';
       let stObj = map.get(s);
       if (!stObj) {
-        stObj = { setor: s, _q: normalizeSearchText(s), total: 0, found: 0, missing: 0, pending: 0, noTag: 0 };
+        stObj = { setor: s, _q: normalizeSearchText(s), total: 0, found: 0, missing: 0, pending: 0, noTag: 0, noTagAbsorbed: 0 };
         map.set(s, stObj);
       }
-      stObj.noTag++;
+      if (isSpAbsorbed(nt.CODIGO, activeLayer)) stObj.noTagAbsorbed++;
+      else stObj.noTag++;
     }
 
     sectorStatsCache = [...map.values()].map((s) => {
@@ -1717,6 +2259,9 @@ const DashboardRenderer = (() => {
     container.innerHTML = list.map((s) => {
       const isActive = selectedSector === s.setor;
       const pctStr = s.pct.toFixed(1).replace('.', ',');
+      const spTxt = s.noTag
+        ? ` · <span style="color:#2563eb;font-weight:700">Sem plaq.: ${s.noTag}${s.noTagAbsorbed ? ` (${s.noTagAbsorbed} abs.)` : ''}</span>`
+        : (s.noTagAbsorbed ? ` · <span style="color:#64748b">S/P abs.: ${s.noTagAbsorbed}</span>` : '');
       return `<button type="button" class="sector-card ${isActive ? 'active' : ''}" data-sector-card="${safe(s.setor)}">
         <div class="sector-card-top">
           <strong>${safe(s.setor)}</strong>
@@ -1724,7 +2269,7 @@ const DashboardRenderer = (() => {
         </div>
         <div class="progress-track"><div class="progress-fill" style="width:${Math.min(100, s.pct).toFixed(1)}%"></div></div>
         <div class="sector-card-meta">
-          <span>Localizados: ${s.found}${s.missing ? ` · Não loc.: ${s.missing}` : ''}${s.noTag ? ` · <span style="color:#2563eb;font-weight:700">Sem plaq.: ${s.noTag}</span>` : ''}</span>
+          <span>Localizados: ${s.found}${s.missing ? ` · Não loc.: ${s.missing}` : ''}${spTxt}</span>
           <span>Pendentes: ${s.pending} / ${s.total}</span>
         </div>
       </button>`;
@@ -1744,8 +2289,169 @@ const DashboardRenderer = (() => {
     renderCanvas();
   }
 
+  function getPostAuditInfo(codStr, isNoTag = false, layer = activeLayer) {
+    if (layer <= 0) return null;
+    const cod = String(codStr || '').trim();
+    if (!cod) return null;
+
+    if (isNoTag) {
+      if (layer >= 2 && l2SpBySpCodeMap.has(cod)) {
+        const r = l2SpBySpCodeMap.get(cod);
+        return {
+          camada: r.camada || 'C2',
+          tipoAjuste: 'VINCULO_SEM_PLAQUETA',
+          ajusteId: r.ajusteId,
+          refVinculo: r.codigoReal,
+          statusLabel: `Absorvida (Vinculada a ${r.codigoReal})`,
+          setorEncontrado: r.setorEncontrado,
+          estadoConservacao: r.estadoConservacao,
+          obs: r.obs,
+          jumpCodigo: r.codigoReal,
+          jumpLabel: `Abrir bem vinculado (${r.codigoReal})`
+        };
+      }
+      return null;
+    }
+
+    const phys = getPhysicalStatus(cod, false);
+    if (l1RevertedSet.has(cod)) {
+      return {
+        camada: 'C1',
+        tipoAjuste: 'ESTORNO_C1',
+        ajusteId: '',
+        refVinculo: '',
+        statusLabel: 'Pendente (Estornado C1)',
+        setorEncontrado: '',
+        estadoConservacao: '',
+        obs: 'Leitura original estornada na Camada 1 (Saneamento Técnico).',
+        jumpCodigo: '',
+        jumpLabel: ''
+      };
+    }
+    if (phys === 'divergent' && l1ReclassifiedFoundSet.has(cod)) {
+      return {
+        camada: 'C1',
+        tipoAjuste: 'TROCA_PREFIXO_11',
+        ajusteId: '',
+        refVinculo: '',
+        statusLabel: 'Conferido OK (Saneado C1)',
+        setorEncontrado: '',
+        estadoConservacao: '',
+        obs: 'Falso conflito removido na Camada 1; leitura remanescente conferida no setor.',
+        jumpCodigo: '',
+        jumpLabel: ''
+      };
+    }
+    if (l1AddedMap.has(cod)) {
+      const r = l1AddedMap.get(cod);
+      return {
+        camada: r.camada || 'C1',
+        tipoAjuste: r.tipoAjuste || 'TROCA_PREFIXO_11',
+        ajusteId: r.ajusteId,
+        refVinculo: r.eventIdEstorno || '',
+        statusLabel: 'Localizado (Saneado C1)',
+        setorEncontrado: r.setorEncontrado,
+        estadoConservacao: r.estadoConservacao,
+        obs: r.obs,
+        jumpCodigo: '',
+        jumpLabel: ''
+      };
+    }
+    if (layer >= 2 && (l2SpByRealMap.has(cod) || l2SpSesaOnlyMap.has(cod))) {
+      const r = l2SpByRealMap.get(cod) || l2SpSesaOnlyMap.get(cod);
+      return {
+        camada: r.camada || 'C2',
+        tipoAjuste: 'VINCULO_SEM_PLAQUETA',
+        ajusteId: r.ajusteId,
+        refVinculo: r.codigoSp || '',
+        statusLabel: 'Conciliado (Sem Plaqueta)',
+        setorEncontrado: r.setorEncontrado,
+        estadoConservacao: r.estadoConservacao,
+        obs: r.obs,
+        jumpCodigo: r.codigoSp || '',
+        jumpLabel: r.codigoSp ? `Ver sobra física (${r.codigoSp})` : ''
+      };
+    }
+    if (layer >= 2 && l2CmeMap.has(cod)) {
+      const r = l2CmeMap.get(cod);
+      const stLbl = r.estadoConservacao === 'Inservível' ? 'Conferido Nominal CME (Inservível)' : 'Conferido Nominal (CME)';
+      return {
+        camada: r.camada || 'CME',
+        tipoAjuste: 'CONFERENCIA_NOMINAL_CME',
+        ajusteId: r.ajusteId,
+        refVinculo: '',
+        statusLabel: stLbl,
+        setorEncontrado: r.setorEncontrado,
+        estadoConservacao: r.estadoConservacao,
+        obs: r.obs,
+        jumpCodigo: '',
+        jumpLabel: ''
+      };
+    }
+    if (layer >= 3 && justifAcceptedSet.has(cod) && !isSesaOnlyPhysicallyFound(cod) && phys !== 'found' && phys !== 'divergent') {
+      return {
+        camada: 'C3',
+        tipoAjuste: 'JUSTIFICATIVA_ACEITA',
+        ajusteId: '',
+        refVinculo: '',
+        statusLabel: 'Justificado Aceito (C3)',
+        setorEncontrado: '',
+        estadoConservacao: '',
+        obs: 'Pendência aceita pela Controladoria na aba JUSTIFICATIVAS.',
+        jumpCodigo: '',
+        jumpLabel: ''
+      };
+    }
+    return null;
+  }
+
+  function renderDetailPostAuditHtml(codStr, isNoTag = false) {
+    const info = getPostAuditInfo(codStr, isNoTag, activeLayer);
+    if (!info) return '';
+    const refPart = info.refVinculo ? ` · Vínculo: <code>${safe(info.refVinculo)}</code>` : '';
+    const locPart = (info.setorEncontrado || info.estadoConservacao)
+      ? `<small>Setor ajustado: ${safe(info.setorEncontrado || '—')} · Conservação: ${safe(info.estadoConservacao || '—')}</small>`
+      : '';
+    const obsPart = info.obs ? `<small>Obs. Controladoria: ${safe(info.obs)}</small>` : '';
+    const jumpBtn = info.jumpCodigo
+      ? `<button type="button" class="pos-jump-btn" data-jump-codigo="${safe(info.jumpCodigo)}">${safe(info.jumpLabel)}</button>`
+      : '';
+    return `<div class="pos-audit-box">
+      <strong>Pós-Inventário (${safe(info.camada)} · ${safe(info.ajusteId || info.tipoAjuste)})</strong>
+      <small>Situação: ${safe(info.statusLabel)}${refPart}</small>
+      ${locPart}
+      ${obsPart}
+      ${jumpBtn}
+    </div>`;
+  }
+
+  function jumpToCodigo(targetCod) {
+    const cod = String(targetCod || '').trim();
+    if (!cod) return;
+    const nt = noTagItems.find((a) => String(a.CODIGO) === cod);
+    if (nt) {
+      selectedCodigo = cod;
+      if (isSpAbsorbed(cod, activeLayer)) statusFilter = 'notag_absorbed';
+      else statusFilter = 'notag';
+      sesaFilter = 'all';
+      if (selectedSector && nt.SETOR !== selectedSector) selectedSector = nt.SETOR;
+      renderSectors();
+      renderCanvas();
+      showAssetDetailByCodigo(cod, true);
+      return;
+    }
+    findInMatrix(cod);
+  }
+
   function handleDetailClick(ev) {
     const targetEl = ev?.target?.nodeType === 3 ? ev.target.parentElement : ev?.target;
+    const jumpBtn = targetEl && typeof targetEl.closest === 'function'
+      ? targetEl.closest('[data-jump-codigo]')
+      : null;
+    if (jumpBtn) {
+      jumpToCodigo(jumpBtn.dataset.jumpCodigo);
+      return;
+    }
     const closeBtn = targetEl && typeof targetEl.closest === 'function'
       ? targetEl.closest('#btnCloseMatrixDetail')
       : null;
@@ -1776,36 +2482,62 @@ const DashboardRenderer = (() => {
       ? SESA_ONLY.filter((a) => {
           const inSec = !selectedSector || (a.SETOR || 'BASE SESA') === selectedSector;
           if (!inSec) return false;
-          return sesaFilter === 'sesa_only' ? true : sesaOnlyFoundSet.has(String(a.CODIGO));
+          return sesaFilter === 'sesa_only' ? true : isSesaOnlyFound(String(a.CODIGO), activeLayer);
         })
       : [];
 
-    const sectorNoTag = (sesaFilter === 'all')
+    const sectorNoTagAll = (sesaFilter === 'all')
       ? (selectedSector ? noTagItems.filter((a) => (a.SETOR || 'SEM SETOR') === selectedSector) : noTagItems)
       : [];
+    const sectorNoTagRem = sectorNoTagAll.filter((a) => !isSpAbsorbed(a.CODIGO, activeLayer));
+    const sectorNoTagAbs = sectorNoTagAll.filter((a) => isSpAbsorbed(a.CODIGO, activeLayer));
 
-    const combinedItems = officialItems.concat(sectorSesaOnly, sectorNoTag);
+    const combinedItems = officialItems.concat(sectorSesaOnly, sectorNoTagRem, sectorNoTagAbs);
 
-    let cntPending = 0, cntFound = 0, cntMissing = 0;
+    let cntPending = 0, cntFound = 0, cntMissing = 0, cntConcSp = 0, cntConfCme = 0, cntJustifAcc = 0;
     for (const a of officialItems) {
       const st = getItemStatus(String(a.CODIGO), a._source === 'inst');
-      if (st === 'found' || st === 'divergent') cntFound++;
+      if (st === 'found' || st === 'divergent' || st === 'saneado_c1') cntFound++;
+      else if (st === 'conciliado_sp') cntConcSp++;
+      else if (st === 'conferido_cme') cntConfCme++;
+      else if (st === 'justif_aceita') cntJustifAcc++;
       else if (st === 'missing') cntMissing++;
       else cntPending++;
     }
+    for (const a of sectorSesaOnly) {
+      const sst = getSesaOnlyStatus(String(a.CODIGO), activeLayer);
+      if (sst === 'conciliado_sp') cntConcSp++;
+      else if (sst === 'justif_aceita') cntJustifAcc++;
+    }
 
-    const sesaOnlyLocCount = sectorSesaOnly.filter((a) => sesaOnlyFoundSet.has(String(a.CODIGO))).length;
-    $('legAll').textContent = combinedItems.length.toLocaleString('pt-BR');
+    const sesaOnlyLocCount = sectorSesaOnly.filter((a) => isSesaOnlyFound(String(a.CODIGO), activeLayer)).length;
+    const totalVisibleAll = officialItems.length + sectorSesaOnly.length + sectorNoTagRem.length;
+    $('legAll').textContent = totalVisibleAll.toLocaleString('pt-BR');
     $('legPending').textContent = cntPending.toLocaleString('pt-BR');
     $('legFound').textContent = cntFound.toLocaleString('pt-BR');
     $('legMissing').textContent = cntMissing.toLocaleString('pt-BR');
-    $('legNoTag').textContent = sectorNoTag.length.toLocaleString('pt-BR');
+    $('legNoTag').textContent = sectorNoTagRem.length.toLocaleString('pt-BR');
     $('legSesaOnly').textContent = (sesaFilter === 'sesa_only' ? sectorSesaOnly.length : sesaOnlyLocCount).toLocaleString('pt-BR');
 
+    if ($('legConcSp')) $('legConcSp').textContent = cntConcSp.toLocaleString('pt-BR');
+    if ($('legConfCme')) $('legConfCme').textContent = cntConfCme.toLocaleString('pt-BR');
+    if ($('legJustifAcc')) $('legJustifAcc').textContent = cntJustifAcc.toLocaleString('pt-BR');
+    if ($('legNoTagAbs')) $('legNoTagAbs').textContent = sectorNoTagAbs.length.toLocaleString('pt-BR');
+
+    const toggleLegBtn = (filterKey, show) => {
+      const btn = document.querySelector(`[data-status-filter="${filterKey}"]`);
+      if (btn) btn.classList.toggle('hidden', !show);
+    };
+    toggleLegBtn('conciliado_sp', activeLayer >= 2 && (cntConcSp > 0 || statusFilter === 'conciliado_sp'));
+    toggleLegBtn('conferido_cme', activeLayer >= 2 && (cntConfCme > 0 || statusFilter === 'conferido_cme'));
+    toggleLegBtn('justif_aceita', activeLayer >= 3 && (cntJustifAcc > 0 || statusFilter === 'justif_aceita'));
+    toggleLegBtn('notag_absorbed', activeLayer >= 2 && (sectorNoTagAbs.length > 0 || statusFilter === 'notag_absorbed'));
+
     const extraParts = [];
+    if (activeLayer > 0) extraParts.push(`Camada ${activeLayer}`);
     if (includeInstrumentais) extraParts.push('c/ instrumentais');
     if (sectorSesaOnly.length > 0) extraParts.push(`${sectorSesaOnly.length} Só SESA`);
-    if (sectorNoTag.length > 0) extraParts.push(`${sectorNoTag.length} sem plaqueta`);
+    if (sectorNoTagRem.length > 0) extraParts.push(`${sectorNoTagRem.length} sem plaqueta${sectorNoTagAbs.length ? ` (${sectorNoTagAbs.length} abs.)` : ''}`);
     const extraLabel = extraParts.length ? ` · ${extraParts.join(' · ')}` : '';
     const officialLabel = sesaFilter === 'sesa_only'
       ? `${sectorSesaOnly.length} itens Só na SESA`
@@ -1817,12 +2549,30 @@ const DashboardRenderer = (() => {
     $('btnClearSectorFilter').classList.toggle('hidden', !selectedSector);
 
     renderedItems = combinedItems.filter((a) => {
+      if (a._isNoTag) {
+        const abs = isSpAbsorbed(a.CODIGO, activeLayer);
+        if (statusFilter === 'notag_absorbed') return abs;
+        if (statusFilter === 'notag') return !abs;
+        if (statusFilter === 'all') return !abs;
+        return false;
+      }
+      if (statusFilter === 'notag' || statusFilter === 'notag_absorbed') return false;
+      if (a._source === 'sesa_only') {
+        const sst = getSesaOnlyStatus(String(a.CODIGO), activeLayer);
+        if (statusFilter === 'all' || statusFilter === 'sesa_only') return true;
+        if (statusFilter === 'conciliado_sp') return sst === 'conciliado_sp';
+        if (statusFilter === 'justif_aceita') return sst === 'justif_aceita';
+        if (statusFilter === 'found') return sst === 'sesa_only' || sst === 'saneado_c1';
+        if (statusFilter === 'pending') return sst === 'sesa_only_pend';
+        return false;
+      }
       if (statusFilter === 'all') return true;
-      if (statusFilter === 'notag') return Boolean(a._isNoTag);
-      if (statusFilter === 'sesa_only') return a._source === 'sesa_only';
-      if (a._isNoTag || a._source === 'sesa_only') return false;
+      if (statusFilter === 'sesa_only') return false;
       const st = getItemStatus(String(a.CODIGO), a._source === 'inst');
-      if (statusFilter === 'found') return st === 'found' || st === 'divergent';
+      if (statusFilter === 'found') return st === 'found' || st === 'divergent' || st === 'saneado_c1';
+      if (statusFilter === 'conciliado_sp') return st === 'conciliado_sp';
+      if (statusFilter === 'conferido_cme') return st === 'conferido_cme';
+      if (statusFilter === 'justif_aceita') return st === 'justif_aceita';
       if (statusFilter === 'missing') return st === 'missing';
       return st === 'pending';
     });
@@ -1894,12 +2644,20 @@ const DashboardRenderer = (() => {
       const y = pad + row * step;
 
       if (a._isNoTag) {
-        ctx.fillStyle = '#2563eb';
+        ctx.fillStyle = isSpAbsorbed(codStr, activeLayer) ? '#94a3b8' : '#2563eb';
       } else if (a._source === 'sesa_only') {
-        ctx.fillStyle = sesaOnlyFoundSet.has(codStr) ? '#7c3aed' : '#dc2626';
+        const sst = getSesaOnlyStatus(codStr, activeLayer);
+        if (sst === 'conciliado_sp') ctx.fillStyle = '#06b6d4';
+        else if (sst === 'justif_aceita') ctx.fillStyle = '#db2777';
+        else if (sst === 'saneado_c1') ctx.fillStyle = '#16a34a';
+        else if (sst === 'sesa_only') ctx.fillStyle = '#7c3aed';
+        else ctx.fillStyle = '#dc2626';
       } else {
         const st = getItemStatus(codStr, a._source === 'inst');
-        if (st === 'found' || st === 'divergent') ctx.fillStyle = '#16a34a';
+        if (st === 'found' || st === 'divergent' || st === 'saneado_c1') ctx.fillStyle = '#16a34a';
+        else if (st === 'conciliado_sp') ctx.fillStyle = '#06b6d4';
+        else if (st === 'conferido_cme') ctx.fillStyle = '#6366f1';
+        else if (st === 'justif_aceita') ctx.fillStyle = '#db2777';
         else if (st === 'missing') ctx.fillStyle = '#d97706';
         else ctx.fillStyle = '#dc2626';
       }
@@ -1931,39 +2689,42 @@ const DashboardRenderer = (() => {
     }
 
     if (item._isNoTag) {
+      const abs = isSpAbsorbed(item.CODIGO, activeLayer);
+      const stKey = abs ? 'notag_absorbed' : 'notag';
       box.innerHTML = `
         <div class="asset-head">
           <div>
-            <span class="pill ${getStatusPillClass('notag')}" style="margin-bottom:5px">${safe(getStatusText('notag'))}</span>
+            <span class="pill ${getStatusPillClass(stKey)}" style="margin-bottom:5px">${safe(getStatusText(stKey))}</span>
             <strong>${safe(item.BEM)}</strong>
             <small>CÓDIGO PROVISÓRIO: ${safe(item.CODIGO)} · SETOR: ${safe(item.SETOR)}</small>
             <small>CONSERVAÇÃO: ${safe(item.CONSERVACAO || '—')}${item.OBSERVACAO ? ` · OBS.: ${safe(item.OBSERVACAO)}` : ''}</small>
             <small>COLABORADOR: ${safe(item.WORKER || '—')} · ${safe(item.DATETIME || '—')}${item.SESSION_CODE ? ` · SESSÃO: ${safe(item.SESSION_CODE)}` : ''}</small>
           </div>
           <button type="button" class="secondary btn-sm" id="btnCloseMatrixDetail">Fechar</button>
-        </div>`;
+        </div>${renderDetailPostAuditHtml(String(item.CODIGO), true)}`;
     } else if (item._source === 'sesa_only') {
-      const isLoc = sesaOnlyFoundSet.has(String(item.CODIGO));
-      const stKey = isLoc ? 'sesa_only' : 'sesa_only_pend';
+      const sst = getSesaOnlyStatus(String(item.CODIGO), activeLayer);
+      const isLoc = isSesaOnlyPhysicallyFound(String(item.CODIGO));
       const valStr = formatBrl(item.VALOR_BRUTO);
       box.innerHTML = `
         <div class="asset-head">
           <div>
             <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:5px">
-              <span class="pill ${getStatusPillClass(stKey)}">${safe(getStatusText(stKey))}</span>
+              <span class="pill ${getStatusPillClass(sst)}">${safe(getStatusText(sst))}</span>
             </div>
             <strong>${safe(item.BEM)}</strong>
             <small>Nº PATRIMÔNIO SESA: ${safe(item.PLAQUETA)} · CÓDIGO: ${safe(item.CODIGO)}</small>
             <small>SETOR SESA: ${safe(item.SETOR)}${item.CATEGORIA_INVENTARIO ? ` · ${safe(item.CATEGORIA_INVENTARIO)}` : ''}${valStr ? ` · Valor Bruto SESA: ${safe(valStr)}` : ''}</small>
           </div>
           <button type="button" class="secondary btn-sm" id="btnCloseMatrixDetail">Fechar</button>
-        </div>${renderDetailJustifHtml(String(item.CODIGO), isLoc)}`;
+        </div>${renderDetailPostAuditHtml(String(item.CODIGO), false)}${renderDetailJustifHtml(String(item.CODIGO), isLoc)}`;
     } else {
       const st = getItemStatus(String(item.CODIGO), item._source === 'inst');
+      const physSt = getPhysicalStatus(String(item.CODIGO), item._source === 'inst');
       const sb = getSesaBadgeInfo(item);
       const sesaPatFull = item.SESA_PAT || (/^\d{12}$/.test(item.PLAQUETA) ? `11${item.PLAQUETA}` : '');
       const valStr = formatBrl(item.VALOR_BRUTO);
-      const isLoc = st === 'found' || st === 'divergent';
+      const isPhysLoc = physSt === 'found' || physSt === 'divergent';
       box.innerHTML = `
         <div class="asset-head">
           <div>
@@ -1977,7 +2738,7 @@ const DashboardRenderer = (() => {
             <small>SETOR: ${safe(item.SETOR)} · LOCALIDADE: ${safe(item.LOCALIDADE)}${valStr ? ` · Valor Bruto SESA: ${safe(valStr)}` : ''}</small>
           </div>
           <button type="button" class="secondary btn-sm" id="btnCloseMatrixDetail">Fechar</button>
-        </div>${renderDetailJustifHtml(String(item.CODIGO), isLoc)}`;
+        </div>${renderDetailPostAuditHtml(String(item.CODIGO), false)}${renderDetailJustifHtml(String(item.CODIGO), isPhysLoc)}`;
     }
     box.classList.remove('hidden');
     if (scrollIntoView) {
@@ -2034,12 +2795,42 @@ const DashboardRenderer = (() => {
       return;
     }
     if (selectedSector && target.SETOR !== selectedSector) selectedSector = target.SETOR;
-    statusFilter = 'all';
+    if (target._isNoTag) {
+      statusFilter = isSpAbsorbed(target.CODIGO, activeLayer) ? 'notag_absorbed' : 'notag';
+    } else {
+      statusFilter = 'all';
+    }
     if (target._source === 'sesa_only') sesaFilter = 'sesa_only';
     else sesaFilter = 'all';
     renderSectors();
     renderCanvas();
     showAssetDetailByCodigo(selectedCodigo, true);
+  }
+
+  function setActiveLayer(layerNum) {
+    const target = Math.max(0, Math.min(3, Math.floor(Number(layerNum) || 0)));
+    if (target === activeLayer) return;
+    activeLayer = target;
+    sectorStatsCache = null;
+    if (activeLayer === 0 && (statusFilter === 'conciliado_sp' || statusFilter === 'conferido_cme' || statusFilter === 'justif_aceita' || statusFilter === 'notag_absorbed')) {
+      statusFilter = 'all';
+    } else if (activeLayer < 2 && (statusFilter === 'conciliado_sp' || statusFilter === 'conferido_cme' || statusFilter === 'notag_absorbed')) {
+      statusFilter = 'all';
+    } else if (activeLayer < 3 && statusFilter === 'justif_aceita') {
+      statusFilter = 'all';
+    }
+    renderAll();
+  }
+
+  function registerPostExportColumns() {
+    if (postExportColsRegistered || typeof DashboardExporter === 'undefined') return;
+    postExportColsRegistered = true;
+    DashboardExporter.registerColumns([
+      { id: 'pos_camada', header: 'CAMADA_POS', type: 'text', getValue: (r) => r.posCamada || '' },
+      { id: 'pos_tipo_ajuste', header: 'TIPO_AJUSTE_POS', type: 'text', getValue: (r) => r.posTipoAjuste || '' },
+      { id: 'pos_codigo_sp', header: 'CODIGO_SP_VINCULADO', type: 'excel_text', getValue: (r) => r.posCodigoSp || '' },
+      { id: 'pos_status', header: 'STATUS_POS_INVENTARIO', type: 'text', getValue: (r) => r.posStatus || '' }
+    ]);
   }
 
   async function toggleIncludeInstrumentais(enabled) {
@@ -2136,6 +2927,7 @@ const DashboardRenderer = (() => {
   function getExportSnapshot() {
     return {
       ready: catalogSorted.length > 0 && Boolean(lastApiData),
+      activeLayer,
       inventory: lastApiData?.inventory || {},
       serverTime: lastApiData?.serverTime || '',
       catalogSorted,
@@ -2146,8 +2938,13 @@ const DashboardRenderer = (() => {
       sesaFilter,
       statusFilter,
       includeInstrumentais,
+      getPhysicalStatus,
       getItemStatus,
-      isSesaOnlyFound: (codStr) => sesaOnlyFoundSet.has(String(codStr)),
+      isSesaOnlyPhysicallyFound,
+      isSesaOnlyFound: (codStr) => isSesaOnlyFound(codStr, activeLayer),
+      getSesaOnlyStatus: (codStr) => getSesaOnlyStatus(codStr, activeLayer),
+      isSpAbsorbed: (spCode) => isSpAbsorbed(spCode, activeLayer),
+      getPostAuditInfo: (codStr, isNoTag = false) => getPostAuditInfo(codStr, isNoTag, activeLayer),
       resolveSesaPatNumber,
       getSesaDedupKey,
       justifSummary,
@@ -2167,6 +2964,9 @@ const DashboardRenderer = (() => {
     setJustifDetails,
     ensureJustifDetails,
     getJustifCategoryForRow,
+    setActiveLayer,
+    getActiveLayer: () => activeLayer,
+    registerPostExportColumns,
     renderCanvas,
     handleCanvasTap,
     handleSectorCardClick,
@@ -2268,7 +3068,11 @@ const DashboardExporter = (() => {
     found: 'Conferido OK',
     divergent: 'Divergente',
     missing: 'Não localizado',
-    pending: 'Pendente'
+    pending: 'Pendente',
+    saneado_c1: 'Localizado (Saneado C1)',
+    conciliado_sp: 'Conciliado (Sem Plaqueta)',
+    conferido_cme: 'Conferido Nominal (CME)',
+    justif_aceita: 'Justificado Aceito (C3)'
   };
 
   function getOfficialSesaLabel(code) {
@@ -2288,6 +3092,21 @@ const DashboardExporter = (() => {
     return cat === justifFilter;
   }
 
+  function buildPosExportMeta(codStr, isNoTag, snap) {
+    const info = typeof snap.getPostAuditInfo === 'function'
+      ? snap.getPostAuditInfo(codStr, isNoTag)
+      : null;
+    if (!info) {
+      return { posCamada: '', posTipoAjuste: '', posCodigoSp: '', posStatus: '' };
+    }
+    return {
+      posCamada: info.camada || '',
+      posTipoAjuste: info.tipoAjuste || '',
+      posCodigoSp: info.refVinculo || '',
+      posStatus: info.statusLabel || ''
+    };
+  }
+
   function collectRows(filters, snap) {
     if (!snap || !snap.ready) return [];
     const sector = String(filters?.sector || '').trim();
@@ -2297,24 +3116,29 @@ const DashboardExporter = (() => {
     const includeInst = Boolean(filters?.includeInst);
     const rows = [];
 
-    if (status === 'notag') {
+    if (status === 'notag' || status === 'notag_absorbed') {
+      const wantAbsorbed = status === 'notag_absorbed';
       for (const nt of snap.noTagItems || []) {
+        const isAbs = typeof snap.isSpAbsorbed === 'function' ? snap.isSpAbsorbed(nt.CODIGO) : false;
+        if (wantAbsorbed !== isAbs) continue;
         const sec = nt.SETOR || 'SEM SETOR';
         if (sector && sec !== sector) continue;
+        const posMeta = buildPosExportMeta(nt.CODIGO, true, snap);
         rows.push({
           plaqueta: nt.PLAQUETA || nt.CODIGO || '',
           bem: nt.BEM || '',
           setor: sec,
           localidade: nt.LOCALIDADE || '',
           codigoMv: nt.CODIGO || '',
-          statusKey: 'notag',
-          statusLabel: 'Sem Plaqueta (Sobra Física)',
+          statusKey: wantAbsorbed ? 'notag_absorbed' : 'notag',
+          statusLabel: wantAbsorbed ? 'Sem Plaqueta Absorvida (Vinculada)' : 'Sem Plaqueta (Sobra Física)',
           categoria: 'Sem Plaqueta',
           sesaStatusCode: '',
           sesaStatusLabel: '',
           nPatrimonioSesa: '',
           valorBrutoSesa: 0,
           dedupKey: nt.CODIGO || '',
+          ...posMeta,
           raw: nt
         });
       }
@@ -2335,9 +3159,10 @@ const DashboardExporter = (() => {
         const codStr = String(a.CODIGO);
         const st = snap.getItemStatus(codStr, isInst);
         if (status !== 'all' && st !== status) continue;
-        const isPhysLoc = st === 'found' || st === 'divergent';
+        const isPhysLoc = st === 'found' || st === 'divergent' || st === 'saneado_c1';
         if (!matchesJustifFilter(justifFilter, codStr, isPhysLoc, snap)) continue;
 
+        const posMeta = buildPosExportMeta(codStr, false, snap);
         rows.push({
           plaqueta: a.PLAQUETA || '',
           bem: a.BEM || '',
@@ -2352,6 +3177,7 @@ const DashboardExporter = (() => {
           nPatrimonioSesa: snap.resolveSesaPatNumber(a),
           valorBrutoSesa: Number(a.VALOR_BRUTO || 0) || 0,
           dedupKey: snap.getSesaDedupKey(a),
+          ...posMeta,
           raw: a
         });
       }
@@ -2362,33 +3188,48 @@ const DashboardExporter = (() => {
         const sec = a.SETOR || 'BASE SESA';
         if (sector && sec !== sector) continue;
         const codStr = String(a.CODIGO);
-        const isFound = snap.isSesaOnlyFound(codStr);
+        const sst = typeof snap.getSesaOnlyStatus === 'function'
+          ? snap.getSesaOnlyStatus(codStr)
+          : (snap.isSesaOnlyFound(codStr) ? 'sesa_only' : 'sesa_only_pend');
+        const isFound = sst !== 'sesa_only_pend';
+        const isPhysFound = sst === 'sesa_only' || sst === 'saneado_c1';
 
         if (sesa === 'all') {
           if (!isFound) continue;
-          if (status !== 'all' && status !== 'found') continue;
+          if (status !== 'all') {
+            if (status === 'found' && !isPhysFound) continue;
+            if (status !== 'found' && status !== sst) continue;
+          }
         } else {
-          if (status === 'found' && !isFound) continue;
-          if (status === 'pending' && isFound) continue;
-          if (status === 'divergent' || status === 'missing') continue;
+          if (status === 'found' && !isPhysFound) continue;
+          else if (status === 'pending' && isFound) continue;
+          else if (status === 'conciliado_sp' && sst !== 'conciliado_sp') continue;
+          else if (status === 'justif_aceita' && sst !== 'justif_aceita') continue;
+          else if (status === 'saneado_c1' && sst !== 'saneado_c1') continue;
+          else if (status === 'divergent' || status === 'missing' || status === 'conferido_cme') continue;
         }
-        if (!matchesJustifFilter(justifFilter, codStr, isFound, snap)) continue;
+        if (!matchesJustifFilter(justifFilter, codStr, isPhysFound, snap)) continue;
 
         const isPat = a.SESA_STATUS === 'P';
+        const statusLabel = sst === 'sesa_only'
+          ? 'Localizado (Só na SESA)'
+          : (OFFICIAL_STATUS_LABELS[sst] ? `${OFFICIAL_STATUS_LABELS[sst]} (Só na SESA)` : 'Pendente (Só na SESA)');
+        const posMeta = buildPosExportMeta(codStr, false, snap);
         rows.push({
           plaqueta: a.PLAQUETA || '',
           bem: a.BEM || '',
           setor: sec,
           localidade: a.LOCALIDADE || 'BASE_SESA',
           codigoMv: codStr,
-          statusKey: isFound ? 'sesa_only' : 'sesa_only_pend',
-          statusLabel: isFound ? 'Localizado (Só na SESA)' : 'Pendente (Só na SESA)',
+          statusKey: sst,
+          statusLabel,
           categoria: 'Só na SESA',
           sesaStatusCode: isPat ? 'P' : 'C',
           sesaStatusLabel: isPat ? 'Só na SESA - Patrimonial' : 'Só na SESA - Extravio 897130201',
           nPatrimonioSesa: snap.resolveSesaPatNumber(a),
           valorBrutoSesa: Number(a.VALOR_BRUTO || 0) || 0,
           dedupKey: snap.getSesaDedupKey(a),
+          ...posMeta,
           raw: a
         });
       }
@@ -2476,11 +3317,18 @@ const DashboardExporter = (() => {
       found: 'CONFERIDOS',
       divergent: 'DIVERGENTES',
       missing: 'NAO_LOCALIZADOS',
-      notag: 'SEM_PLAQUETA'
+      saneado_c1: 'SANEADOS_C1',
+      conciliado_sp: 'CONCILIADOS_SP',
+      conferido_cme: 'CONFERIDOS_CME',
+      justif_aceita: 'JUSTIF_ACEITAS',
+      notag: 'SEM_PLAQUETA',
+      notag_absorbed: 'SEM_PLAQUETA_ABSORVIDA'
     };
     const stSlug = statusMap[filters?.status] || 'TODOS';
-    const parts = [invId, secSlug, stSlug];
-    if (filters?.status !== 'notag') {
+    const parts = [invId];
+    if ((snap?.activeLayer || 0) > 0) parts.push(`CAMADA${snap.activeLayer}`);
+    parts.push(secSlug, stSlug);
+    if (filters?.status !== 'notag' && filters?.status !== 'notag_absorbed') {
       const sesaMap = {
         C: 'EXTRAVIO_897130201',
         P: 'PATRIMONIAL_SESA',
@@ -2518,12 +3366,18 @@ const DashboardExporter = (() => {
       found: 'conferidos OK',
       divergent: 'divergentes',
       missing: 'não localizados',
-      notag: 'sem plaqueta (sobra física)'
+      saneado_c1: 'saneados C1',
+      conciliado_sp: 'conciliados sem plaqueta',
+      conferido_cme: 'conferidos nominais CME',
+      justif_aceita: 'justificados aceitos',
+      notag: 'sem plaqueta (sobra física)',
+      notag_absorbed: 'sem plaqueta absorvida'
     };
     const stText = stLabels[filters?.status] || 'itens';
-    const basePart = `${invId} · ${secLabel} · ${summary.count.toLocaleString('pt-BR')} ${stText}`;
+    const layerPrefix = (snap?.activeLayer || 0) > 0 ? ` · Camada ${snap.activeLayer}` : '';
+    const basePart = `${invId}${layerPrefix} · ${secLabel} · ${summary.count.toLocaleString('pt-BR')} ${stText}`;
     let out = basePart;
-    if (filters?.status !== 'notag') {
+    if (filters?.status !== 'notag' && filters?.status !== 'notag_absorbed') {
       if (summary.extravioRows > 0) {
         out = `${basePart} (${summary.extravioUnique.toLocaleString('pt-BR')} Extravio 897130201 · ${formatMoneyBr(summary.extravioValorBruto)})`;
       } else if (summary.totalValorBruto > 0) {
@@ -2541,8 +3395,12 @@ const DashboardExporter = (() => {
 
   function getAvailableSectors(snap, filters) {
     const set = new Set();
-    if (filters.status === 'notag') {
-      for (const nt of snap.noTagItems || []) set.add(nt.SETOR || 'SEM SETOR');
+    if (filters.status === 'notag' || filters.status === 'notag_absorbed') {
+      const wantAbs = filters.status === 'notag_absorbed';
+      for (const nt of snap.noTagItems || []) {
+        const isAbs = typeof snap.isSpAbsorbed === 'function' ? snap.isSpAbsorbed(nt.CODIGO) : false;
+        if (wantAbs === isAbs) set.add(nt.SETOR || 'SEM SETOR');
+      }
     } else if (filters.sesa === 'sesa_only') {
       for (const a of snap.sesaOnly || []) set.add(a.SETOR || 'BASE SESA');
     } else {
@@ -2586,9 +3444,35 @@ const DashboardExporter = (() => {
     }
   }
 
-  function syncDisabledFields(filters) {
-    const isNoTag = filters.status === 'notag';
+  function syncDisabledFields(filters, snap) {
+    const isNoTag = filters.status === 'notag' || filters.status === 'notag_absorbed';
     const isSesaOnly = !isNoTag && filters.sesa === 'sesa_only';
+    const activeLayer = Number(snap?.activeLayer || 0);
+
+    const statusEl = $('expStatus');
+    if (statusEl) {
+      for (const opt of statusEl.options) {
+        const reqLayer = Number(opt.dataset?.posLayer || 0);
+        const allow = reqLayer === 0 || activeLayer >= reqLayer;
+        opt.hidden = !allow;
+        opt.disabled = !allow;
+      }
+      if (statusEl.selectedOptions?.[0]?.disabled) {
+        statusEl.value = 'all';
+        filters.status = 'all';
+      }
+    }
+
+    const layerBanner = $('expLayerBanner');
+    if (layerBanner) {
+      if (activeLayer > 0) {
+        layerBanner.textContent = `Exportando visão da Camada ${activeLayer} (inclui colunas CAMADA_POS, TIPO_AJUSTE_POS, CODIGO_SP_VINCULADO e STATUS_POS_INVENTARIO).`;
+        layerBanner.classList.remove('hidden');
+      } else {
+        layerBanner.textContent = '';
+        layerBanner.classList.add('hidden');
+      }
+    }
 
     const sesaEl = $('expSesa');
     const sesaWrap = $('expSesaWrap');
@@ -2626,7 +3510,7 @@ const DashboardExporter = (() => {
     if (!modalOpen) return;
     const snap = DashboardRenderer.getExportSnapshot();
     const filters = readFilters();
-    syncDisabledFields(filters);
+    syncDisabledFields(filters, snap);
     syncPresetButtons(filters);
 
     const box = $('expSummary');
@@ -2646,7 +3530,7 @@ const DashboardExporter = (() => {
     const notes = [];
     if (noticeMsg) notes.push(noticeMsg);
 
-    if (filters.status === 'notag') {
+    if (filters.status === 'notag' || filters.status === 'notag_absorbed') {
       notes.push('Filtro SESA e Instrumentais não se aplicam a Sobras Físicas (Sem Plaqueta).');
     } else if (filters.sesa === 'sesa_only' && (filters.status === 'divergent' || filters.status === 'missing')) {
       notes.push('Itens "Só na SESA" possuem apenas status Pendente ou Localizado.');
@@ -2711,7 +3595,11 @@ const DashboardExporter = (() => {
     if (typeof JustificationManager !== 'undefined' && typeof JustificationManager.registerExportColumns === 'function') {
       JustificationManager.registerExportColumns();
     }
-    const initialStatus = (snap.statusFilter === 'pending' || snap.statusFilter === 'missing' || snap.statusFilter === 'notag')
+    if (typeof DashboardRenderer.registerPostExportColumns === 'function') {
+      DashboardRenderer.registerPostExportColumns();
+    }
+    const allowedStatuses = new Set(['pending', 'missing', 'notag', 'notag_absorbed', 'conciliado_sp', 'conferido_cme', 'justif_aceita']);
+    const initialStatus = allowedStatuses.has(snap.statusFilter)
       ? snap.statusFilter
       : 'all';
     const initialSesa = snap.sesaFilter || 'all';
@@ -2800,8 +3688,8 @@ const DashboardExporter = (() => {
     }
 
     const nextFilters = readFilters();
-    syncDisabledFields(nextFilters);
     const snap = DashboardRenderer.getExportSnapshot();
+    syncDisabledFields(nextFilters, snap);
     populateSectorSelect(snap, nextFilters, prevSector);
     updatePreview();
   }
@@ -2810,6 +3698,9 @@ const DashboardExporter = (() => {
     if (isLoadingInst || isDownloading) return;
     if (typeof JustificationManager !== 'undefined' && typeof JustificationManager.registerExportColumns === 'function') {
       JustificationManager.registerExportColumns();
+    }
+    if (typeof DashboardRenderer.registerPostExportColumns === 'function') {
+      DashboardRenderer.registerPostExportColumns();
     }
     const snap = DashboardRenderer.getExportSnapshot();
     if (!snap.ready) return;
@@ -3469,7 +4360,7 @@ const SessionManager = (() => {
   }
 
   async function loadDashboard(opts = {}) {
-    const { queryCode = '', silent = false } = opts;
+    const { queryCode = '', silent = false, forceRefresh = false } = opts;
     const effectiveCode = (queryCode || state?.queryCode || state?.inventarioId || state?.sessionCode || '').trim().toUpperCase();
     if (!effectiveCode && !state?.managerToken) return false;
 
@@ -3486,7 +4377,8 @@ const SessionManager = (() => {
     try {
       const data = await postApi('getDashboard', {
         queryCode: effectiveCode,
-        managerToken: state?.managerToken || ''
+        managerToken: state?.managerToken || '',
+        forceRefresh: forceRefresh ? 1 : 0
       });
       if (!data.ok) {
         if (!silent) toast(data.error || 'Não foi possível carregar o painel.', 4500);
@@ -3761,11 +4653,11 @@ const JustificationManager = (() => {
   }
 
   function getExportJustifValues(row, ctx) {
-    if (!row || row.statusKey === 'notag') return null;
+    if (!row || row.statusKey === 'notag' || row.statusKey === 'notag_absorbed') return null;
     const snap = ctx?.snapshot;
     if (!snap) return null;
     const cod = String(row.codigoMv || '').trim();
-    const isPhysLoc = row.statusKey === 'found' || row.statusKey === 'divergent' || row.statusKey === 'sesa_only';
+    const isPhysLoc = row.statusKey === 'found' || row.statusKey === 'divergent' || row.statusKey === 'saneado_c1' || row.statusKey === 'sesa_only';
     const detail = typeof snap.getJustifDetail === 'function' ? snap.getJustifDetail(cod) : null;
     const cat = typeof snap.getJustifCategoryForRow === 'function'
       ? snap.getJustifCategoryForRow(cod, isPhysLoc)
@@ -3879,7 +4771,9 @@ const JustificationManager = (() => {
     const pushOfficial = (arr, isInst) => {
       for (const a of arr) {
         const codStr = String(a.CODIGO);
-        const st = snap.getItemStatus(codStr, isInst);
+        const st = snap.getPhysicalStatus
+          ? snap.getPhysicalStatus(codStr, isInst)
+          : snap.getItemStatus(codStr, isInst);
         if (st !== 'pending' && st !== 'missing') continue;
         const detail = snap.getJustifDetail ? snap.getJustifDetail(codStr) : null;
         const ctrlStatus = detail ? normalizeJustifCtrlStatusClient(detail.statusControladoria) : '';
@@ -3918,7 +4812,10 @@ const JustificationManager = (() => {
     if (scope === 'sesa_only' || scope === 'all') {
       for (const a of (snap.sesaOnly || [])) {
         const codStr = String(a.CODIGO);
-        if (snap.isSesaOnlyFound(codStr)) continue;
+        const physSesaFound = snap.isSesaOnlyPhysicallyFound
+          ? snap.isSesaOnlyPhysicallyFound(codStr)
+          : snap.isSesaOnlyFound(codStr);
+        if (physSesaFound) continue;
         const detail = snap.getJustifDetail ? snap.getJustifDetail(codStr) : null;
         const ctrlStatus = detail ? normalizeJustifCtrlStatusClient(detail.statusControladoria) : '';
         const isAccepted = ctrlStatus === 'Aceita';
@@ -6616,7 +7513,7 @@ $('btnCollectorPortal').onclick = () => {
   if (SessionManager.isManager()) SessionManager.showView('portal');
   else SessionManager.leaveSessionLocally();
 };
-$('btnRefreshDash').onclick = () => SessionManager.loadDashboard();
+$('btnRefreshDash').onclick = () => SessionManager.loadDashboard({ forceRefresh: true });
 $('btnDashToCollect').onclick = () => SessionManager.showView('collector');
 $('btnDashToPortal').onclick = () => {
   if (SessionManager.isManager()) SessionManager.showView('portal');
@@ -6641,6 +7538,22 @@ document.querySelectorAll('[data-status-filter]').forEach((btn) => {
 document.querySelectorAll('[data-sesa-filter]').forEach((btn) => {
   btn.onclick = () => DashboardRenderer.setSesaFilter(btn.dataset.sesaFilter);
 });
+if ($('dashLayerBar')) {
+  $('dashLayerBar').addEventListener('click', (e) => {
+    const targetEl = e?.target?.nodeType === 3 ? e.target.parentElement : e?.target;
+    const btn = targetEl?.closest ? targetEl.closest('[data-layer]') : null;
+    if (!btn || btn.disabled) return;
+    DashboardRenderer.setActiveLayer(Number(btn.dataset.layer));
+  });
+}
+if ($('dashWaterfallBody')) {
+  $('dashWaterfallBody').addEventListener('click', (e) => {
+    const targetEl = e?.target?.nodeType === 3 ? e.target.parentElement : e?.target;
+    const row = targetEl?.closest ? targetEl.closest('[data-wf-layer]') : null;
+    if (!row) return;
+    DashboardRenderer.setActiveLayer(Number(row.dataset.wfLayer));
+  });
+}
 $('dashToggleInst').onchange = (e) => DashboardRenderer.toggleIncludeInstrumentais(e.target.checked);
 document.addEventListener('fullscreenchange', () => DashboardRenderer.onFullscreenChange());
 
