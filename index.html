@@ -199,6 +199,7 @@ body.tv-mode .sector-list{max-height:58vh}
 body.tv-mode .waterfall-table{font-size:14px}
 body.tv-mode .waterfall-table th,body.tv-mode .waterfall-table td{padding:8px 10px}
 body.tv-mode .cme-kpi b{font-size:22px}
+body.tv-mode .layer-defense-banner{font-size:14px;padding:9px 14px}
 
 /* Ciclo F: Camadas Pós-Inventário, Ponte SESA, Audit Box e Bloco CME */
 .layer-bar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:10px;padding:8px 10px;border-radius:12px;background:#f4f8f7;border:1px solid #d5e3df}
@@ -232,6 +233,16 @@ body.tv-mode .cme-kpi b{font-size:22px}
 .pill.pos-cme{background:#e0e7ff;color:#3730a3;border:1px solid #6366f1}
 .pill.pos-justif{background:#fce7f3;color:#9d174d;border:1px solid #db2777}
 .pill.pos-absorbed{background:#f1f5f9;color:#475569;border:1px dashed #94a3b8}
+.pill.pos-defesa-sesa{background:#ccfbf1;color:#115e59;border:1px solid #0f766e}
+.pill.pos-san-mv{background:#f1f5f9;color:#334155;border:1px solid #64748b}
+.layer-defense-banner{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin:-2px 0 10px;padding:8px 12px;border-radius:10px;font-size:12px;font-weight:650;line-height:1.4}
+.layer-defense-banner.is-defesa{background:#fffbeb;border:1px solid #f59e0b;color:#92400e}
+.layer-defense-banner.is-aceito{background:#f0fdfa;border:1px solid #0f766e;color:#115e59}
+.layer-defense-btn{padding:5px 10px;min-height:30px;font-size:11px;border-radius:8px;border:1px solid #0f766e;background:#fff;color:#0f766e;font-weight:700;cursor:pointer;white-space:nowrap}
+.wf-row-defesa{cursor:pointer;transition:background .12s}
+.wf-row-defesa td{background:#f0fdfa;color:#115e59}
+.wf-row-defesa.active td{background:#ccfbf1;font-weight:700}
+.wf-row-defesa.active td:first-child{box-shadow:inset 3px 0 0 #0f766e}
 .pos-audit-box{margin-top:8px;padding:8px 10px;border-radius:8px;background:#f8fafc;border:1px solid #cbd5e1;font-size:12px;color:#1e293b;line-height:1.45}
 .pos-audit-box small{display:block;color:#475569;margin-top:2px}
 .pos-jump-btn{margin-top:6px;padding:4px 9px;min-height:28px;font-size:11px;border-radius:7px;background:#e0f2fe;color:#075985;border:1px solid #7dd3fc;font-weight:700;cursor:pointer}
@@ -556,7 +567,13 @@ body.tv-mode .cme-kpi b{font-size:22px}
       <button type="button" class="layer-btn" data-layer="1" disabled>Camada 1 · + Saneamento <span id="layerCnt1" class="layer-cnt">0</span></button>
       <button type="button" class="layer-btn" data-layer="2" disabled>Camada 2 · + S/P &amp; CME <span id="layerCnt2" class="layer-cnt">0</span></button>
       <button type="button" class="layer-btn" data-layer="3" disabled>Camada 3 · + Justif. Aceitas <span id="layerCnt3" class="layer-cnt">0</span></button>
+      <button type="button" class="layer-btn" data-layer="4" id="btnLayer4" disabled><span id="layerLbl4">Camada 4 · + Defesa SESA</span> <span id="layerCnt4" class="layer-cnt">0</span></button>
       <span id="dashLayerGovNote" class="layer-gov-note tv-hide hidden"></span>
+    </div>
+
+    <div id="dashLayerDefenseBanner" class="layer-defense-banner hidden" role="status">
+      <span id="dashLayerDefenseText"></span>
+      <button type="button" id="btnOpenInstFromL4" class="layer-defense-btn tv-hide hidden">Abrir Instrumentais no ScanDisk (8.880)</button>
     </div>
 
     <div id="dashWaterfallCard" class="dash-subcard waterfall-card hidden">
@@ -663,6 +680,8 @@ body.tv-mode .cme-kpi b{font-size:22px}
             <button type="button" class="leg-btn hidden" data-status-filter="conciliado_sp"><span class="swatch" style="background:#06b6d4"></span>Concil. S/P (<span id="legConcSp">0</span>)</button>
             <button type="button" class="leg-btn hidden" data-status-filter="conferido_cme"><span class="swatch" style="background:#6366f1"></span>Nominal CME (<span id="legConfCme">0</span>)</button>
             <button type="button" class="leg-btn hidden" data-status-filter="justif_aceita"><span class="swatch" style="background:#db2777"></span>Justif. Aceita (<span id="legJustifAcc">0</span>)</button>
+            <button type="button" class="leg-btn hidden" data-status-filter="defesa_sesa_cme"><span class="swatch" style="background:#0f766e"></span><span id="legDefesaSesaLbl">Defesa SESA</span> (<span id="legDefesaSesa">0</span>)</button>
+            <button type="button" class="leg-btn hidden" data-status-filter="saneamento_mv_cme"><span class="swatch" style="background:#64748b"></span>Saneam. MV (<span id="legSanMv">0</span>)</button>
             <button type="button" class="leg-btn" data-status-filter="notag"><span class="swatch" style="background:#2563eb"></span>Sem Plaqueta (<span id="legNoTag">0</span>)</button>
             <button type="button" class="leg-btn hidden" data-status-filter="notag_absorbed"><span class="swatch" style="background:#94a3b8"></span>S/P Absorv. (<span id="legNoTagAbs">0</span>)</button>
             <button type="button" class="leg-btn" data-status-filter="sesa_only"><span class="swatch" style="background:#7c3aed"></span>Só na SESA (<span id="legSesaOnly">0</span>)</button>
@@ -743,6 +762,8 @@ body.tv-mode .cme-kpi b{font-size:22px}
             <option value="conciliado_sp" data-pos-layer="2">Conciliado (Sem Plaqueta)</option>
             <option value="conferido_cme" data-pos-layer="2">Conferido Nominal (CME)</option>
             <option value="justif_aceita" data-pos-layer="3">Justificado Aceito (C3)</option>
+            <option value="defesa_sesa_cme" data-pos-layer="4">Defesa / Aceite SESA (CME — C4)</option>
+            <option value="saneamento_mv_cme" data-pos-layer="4">Saneamento Interno MV (CME — C4)</option>
             <option value="notag">Sem Plaqueta (Sobra Física)</option>
             <option value="notag_absorbed" data-pos-layer="2">Sem Plaqueta Absorvida (Vinculada)</option>
           </select>

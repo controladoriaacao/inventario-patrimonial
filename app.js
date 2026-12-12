@@ -1167,7 +1167,7 @@ const DashboardRenderer = (() => {
   let justifFetchPromise = null;
 
   // Ciclo F: Camadas Pós-Inventário & CME
-  let activeLayer = 0; // 0 (Foto Física) | 1 (+ Saneamento) | 2 (+ S/P & CME) | 3 (+ Justif. Aceitas)
+  let activeLayer = 0; // 0 (Foto Física) | 1 (+ Saneamento) | 2 (+ S/P & CME) | 3 (+ Justif. Aceitas) | 4 (+ Defesa SESA CME)
   let currentInvIdForLayer = '';
   let postInventory = null;
   let l1RevertedSet = new Set();
@@ -1177,13 +1177,16 @@ const DashboardRenderer = (() => {
   let l2SpSesaOnlyMap = new Map();
   let l2SpBySpCodeMap = new Map();
   let l2CmeMap = new Map();
+  let l4CmeDefense = { active: false, mode: null, ajusteId: '', obs: '' };
+  let l4ExcludedNominalSet = new Set();
+  let instByCodigoMap = new Map();
   let cmeData = null;
   let postExportColsRegistered = false;
 
   let includeInstrumentais = false;
   let sesaFilter = 'all'; // all | C | P | N | sesa_only
   let selectedSector = '';
-  let statusFilter = 'all'; // all | pending | found | missing | conciliado_sp | conferido_cme | justif_aceita | notag | notag_absorbed | sesa_only
+  let statusFilter = 'all'; // all | pending | found | missing | conciliado_sp | conferido_cme | justif_aceita | defesa_sesa_cme | saneamento_mv_cme | notag | notag_absorbed | sesa_only
   let sectorSort = 'pct_asc';
   let sectorSearch = '';
   let selectedCodigo = '';
@@ -1279,17 +1282,28 @@ const DashboardRenderer = (() => {
     });
   }
 
+  function rebuildInstMap() {
+    instByCodigoMap = new Map();
+    for (const a of INST_BASE) {
+      instByCodigoMap.set(String(a.CODIGO), a);
+    }
+  }
+
   function onCatalogReady() {
     catalogSorted = sortAssetsBySectorAndPlaqueta(BASE);
-    if (instLoaded && INST_BASE.length) instSorted = sortAssetsBySectorAndPlaqueta(INST_BASE);
+    if (instLoaded && INST_BASE.length) {
+      rebuildInstMap();
+      instSorted = sortAssetsBySectorAndPlaqueta(INST_BASE);
+    }
     sectorStatsCache = null;
     if (lastApiData) renderAll();
   }
 
   function onInstLoaded() {
+    rebuildInstMap();
     instSorted = sortAssetsBySectorAndPlaqueta(INST_BASE);
     sectorStatsCache = null;
-    if (lastApiData && (includeInstrumentais || l2CmeMap.size > 0 || (instFoundSet.size + instDivergentSet.size + instMissingSet.size) > 0)) {
+    if (lastApiData && (includeInstrumentais || l2CmeMap.size > 0 || l4CmeDefense.active || (instFoundSet.size + instDivergentSet.size + instMissingSet.size) > 0)) {
       renderAll();
     } else if (typeof DashboardExporter !== 'undefined' && DashboardExporter.isOpen()) {
       DashboardExporter.refreshPreviewOnly();
@@ -1324,6 +1338,13 @@ const DashboardRenderer = (() => {
       if (l2CmeMap.has(codStr)) return 'conferido_cme';
     }
     if (layer >= 3 && justifAcceptedSet.has(codStr)) return 'justif_aceita';
+    if (layer >= 4 && isInst && l4CmeDefense.active && phys === 'pending') {
+      if (l4ExcludedNominalSet.has(codStr)) return phys;
+      const instAsset = instByCodigoMap.get(codStr);
+      if (!instAsset || Number(instAsset.VALOR_BRUTO || 0) >= 1000) return phys;
+      if (instAsset.SESA_STATUS === 'C' || instAsset.SESA_STATUS === 'P') return 'defesa_sesa_cme';
+      return 'saneamento_mv_cme';
+    }
     return phys;
   }
 
@@ -1338,7 +1359,9 @@ const DashboardRenderer = (() => {
       st === 'saneado_c1' ||
       st === 'conciliado_sp' ||
       st === 'conferido_cme' ||
-      st === 'justif_aceita'
+      st === 'justif_aceita' ||
+      st === 'defesa_sesa_cme' ||
+      st === 'saneamento_mv_cme'
     );
   }
 
@@ -1372,6 +1395,8 @@ const DashboardRenderer = (() => {
     if (st === 'conciliado_sp') return 'Conciliado (Sem Plaqueta)';
     if (st === 'conferido_cme') return 'Conferido Nominal (CME)';
     if (st === 'justif_aceita') return 'Justificado Aceito (C3)';
+    if (st === 'defesa_sesa_cme') return l4CmeDefense.mode === 'aceito' ? 'Aceito SESA (CME)' : 'Em Defesa SESA (CME)';
+    if (st === 'saneamento_mv_cme') return 'Saneamento Interno MV (CME)';
     if (st === 'found') return 'Conferido';
     if (st === 'divergent') return 'Com divergência';
     if (st === 'missing') return 'Não localizado';
@@ -1386,6 +1411,8 @@ const DashboardRenderer = (() => {
     if (st === 'conciliado_sp') return 'pos-sp';
     if (st === 'conferido_cme') return 'pos-cme';
     if (st === 'justif_aceita') return 'pos-justif';
+    if (st === 'defesa_sesa_cme') return 'pos-defesa-sesa';
+    if (st === 'saneamento_mv_cme') return 'pos-san-mv';
     if (st === 'found') return 'ok';
     if (st === 'divergent' || st === 'missing') return 'warn';
     return 'err';
@@ -1442,9 +1469,22 @@ const DashboardRenderer = (() => {
     l2SpSesaOnlyMap = new Map();
     l2SpBySpCodeMap = new Map();
     l2CmeMap = new Map();
+    l4CmeDefense = { active: false, mode: null, ajusteId: '', obs: '' };
+    l4ExcludedNominalSet = new Set();
     cmeData = (pi && pi.cme && typeof pi.cme === 'object') ? pi.cme : null;
 
     if (!pi) return;
+
+    if (pi.l4CmeDefense && typeof pi.l4CmeDefense === 'object') {
+      const d4 = pi.l4CmeDefense;
+      l4CmeDefense = {
+        active: Boolean(d4.active),
+        mode: d4.mode === 'aceito' ? 'aceito' : (d4.mode === 'em_defesa' ? 'em_defesa' : null),
+        ajusteId: String(d4.ajusteId || '').trim(),
+        obs: String(d4.obs || '').trim()
+      };
+      l4ExcludedNominalSet = parseCodeSet(d4.excludedNominalCsv);
+    }
 
     const f1 = Array.isArray(pi.l1AddedFields) ? pi.l1AddedFields : [];
     const idx1 = (name, fb) => { const i = f1.indexOf(name); return i >= 0 ? i : fb; };
@@ -1529,6 +1569,8 @@ const DashboardRenderer = (() => {
     if (nextInvId && nextInvId !== currentInvIdForLayer) {
       currentInvIdForLayer = nextInvId;
       activeLayer = 0;
+    } else if (activeLayer === 4 && !l4CmeDefense.active) {
+      activeLayer = 0;
     }
     if (nextInvId && nextInvId !== justifDetailsInvId) {
       justifDetailsMap = new Map();
@@ -1548,7 +1590,7 @@ const DashboardRenderer = (() => {
       SESSION_CODE: String(x.sessionCode || '').trim()
     }));
 
-    const hasInstActivity = (instFoundSet.size + instDivergentSet.size + instMissingSet.size + l2CmeMap.size) > 0;
+    const hasInstActivity = (instFoundSet.size + instDivergentSet.size + instMissingSet.size + l2CmeMap.size) > 0 || l4CmeDefense.active;
     if (hasInstActivity && !instLoaded) {
       ensureInstrumentaisLoaded().catch(() => {});
     }
@@ -1568,21 +1610,42 @@ const DashboardRenderer = (() => {
       }
     });
     if (c3 === 0 && Number(lc.l3JustifAccepted || 0) > 0) c3 = Number(lc.l3JustifAccepted || 0);
-    return { c1, c2, c3, pendingVal: Number(lc.pendingValidation || 0) };
+
+    let c4 = 0;
+    let c4PendingInst = 0;
+    let c4Loading = false;
+    if (l4CmeDefense.active) {
+      if (instSorted.length === 0) {
+        c4Loading = true;
+      } else {
+        for (const a of instSorted) {
+          const st4 = getEffectiveStatus(String(a.CODIGO), true, 4);
+          if (st4 === 'defesa_sesa_cme' || st4 === 'saneamento_mv_cme') c4++;
+          else if (st4 === 'pending') c4PendingInst++;
+        }
+      }
+    }
+    return { c1, c2, c3, c4, c4PendingInst, c4Loading, pendingVal: Number(lc.pendingValidation || 0) };
   }
 
   function renderLayerSelector() {
     const bar = $('dashLayerBar');
     if (!bar) return;
-    const { c1, c2, c3, pendingVal } = getLayerActionCounts();
+    const { c1, c2, c3, c4, c4PendingInst, c4Loading, pendingVal } = getLayerActionCounts();
     if ($('layerCnt1')) $('layerCnt1').textContent = c1.toLocaleString('pt-BR');
     if ($('layerCnt2')) $('layerCnt2').textContent = c2.toLocaleString('pt-BR');
     if ($('layerCnt3')) $('layerCnt3').textContent = c3.toLocaleString('pt-BR');
+    if ($('layerLbl4')) {
+      $('layerLbl4').textContent = l4CmeDefense.mode === 'aceito'
+        ? 'Camada 4 · + Aceito SESA'
+        : 'Camada 4 · + Defesa SESA';
+    }
+    if ($('layerCnt4')) $('layerCnt4').textContent = c4Loading ? '...' : c4.toLocaleString('pt-BR');
 
     bar.querySelectorAll('[data-layer]').forEach((btn) => {
       const l = Number(btn.dataset.layer || 0);
-      const cnt = l === 1 ? c1 : (l === 2 ? c2 : (l === 3 ? c3 : 1));
-      btn.disabled = l > 0 && cnt === 0;
+      const isDisabled = l === 4 ? !l4CmeDefense.active : (l > 0 && (l === 1 ? c1 : (l === 2 ? c2 : c3)) === 0);
+      btn.disabled = isDisabled;
       btn.classList.toggle('active', activeLayer === l);
       btn.setAttribute('aria-pressed', activeLayer === l ? 'true' : 'false');
     });
@@ -1595,6 +1658,33 @@ const DashboardRenderer = (() => {
       } else {
         govEl.textContent = '';
         govEl.classList.add('hidden');
+      }
+    }
+
+    const defBanner = $('dashLayerDefenseBanner');
+    const defText = $('dashLayerDefenseText');
+    const btnOpenInst = $('btnOpenInstFromL4');
+    if (defBanner && defText) {
+      if (activeLayer === 4 && l4CmeDefense.active) {
+        defBanner.className = `layer-defense-banner ${l4CmeDefense.mode === 'aceito' ? 'is-aceito' : 'is-defesa'}`;
+        const obsSuffix = l4CmeDefense.obs ? ` · ${l4CmeDefense.obs}` : '';
+        defText.textContent = l4CmeDefense.mode === 'aceito'
+          ? `✅ HOMOLOGADO · Aceito SESA — Defesa coletiva e baixa < 80 VRTE CME homologadas pela SESA${obsSuffix}`
+          : `⚖️ CENÁRIO PROJETADO · Em defesa SESA — Defesa coletiva e baixa < 80 VRTE em trâmite na SESA (não homologado)${obsSuffix}`;
+        if (btnOpenInst) {
+          if (includeInstrumentais) {
+            btnOpenInst.classList.add('hidden');
+          } else {
+            btnOpenInst.textContent = c4Loading
+              ? 'Abrir Instrumentais no ScanDisk (8.880)'
+              : `Abrir Instrumentais no ScanDisk (ver ${c4PendingInst.toLocaleString('pt-BR')} pendentes)`;
+            btnOpenInst.classList.remove('hidden');
+          }
+        }
+      } else {
+        defBanner.classList.add('hidden');
+        defText.textContent = '';
+        if (btnOpenInst) btnOpenInst.classList.add('hidden');
       }
     }
   }
@@ -1636,24 +1726,26 @@ const DashboardRenderer = (() => {
         const key = getSesaDedupKey(a);
         let entry = instExtMap.get(key);
         if (!entry) {
-          entry = { val: Number(a.VALOR_BRUTO || 0) || 0, r0: false, r2: false };
+          entry = { val: Number(a.VALOR_BRUTO || 0) || 0, r0: false, r2: false, r4: false };
           instExtMap.set(key, entry);
         }
         const cod = String(a.CODIGO);
         if (isResolvedStatus(getEffectiveStatus(cod, true, 0))) entry.r0 = true;
         if (isResolvedStatus(getEffectiveStatus(cod, true, 2))) entry.r2 = true;
+        if (isResolvedStatus(getEffectiveStatus(cod, true, 4))) entry.r4 = true;
       }
     }
 
     let instBaseCount = 0;
     let instBaseVal = 0;
-    let instC0 = 0, instV0 = 0, instC2 = 0, instV2 = 0;
+    let instC0 = 0, instV0 = 0, instC2 = 0, instV2 = 0, instC4 = 0, instV4 = 0;
     if (instExtMap.size > 0) {
       instExtMap.forEach((e) => {
         instBaseCount++;
         instBaseVal += e.val;
         if (e.r0) { instC0++; instV0 += e.val; }
         if (e.r2) { instC2++; instV2 += e.val; }
+        if (e.r4) { instC4++; instV4 += e.val; }
       });
     } else if (CATALOG_META) {
       instBaseCount = Math.max(0, Number(CATALOG_META.sesaExtravioUnicos || 0) - Number(CATALOG_META.sesaExtravioRegularesUnicos || 0));
@@ -1671,7 +1763,9 @@ const DashboardRenderer = (() => {
       instV0,
       instC2,
       instV2,
-      hasInstDelta: instC2 > instC0 || l2CmeMap.size > 0
+      instC4,
+      instV4,
+      hasInstDelta: instC2 > instC0 || l2CmeMap.size > 0 || l4CmeDefense.active
     };
   }
 
@@ -1680,7 +1774,7 @@ const DashboardRenderer = (() => {
     const body = $('dashWaterfallBody');
     if (!card || !body || !catalogSorted.length) return;
     const { c1, c2, c3 } = getLayerActionCounts();
-    const hasAnyLayerData = (c1 + c2 + c3) > 0 || Boolean(cmeData?.rows?.length);
+    const hasAnyLayerData = (c1 + c2 + c3) > 0 || l4CmeDefense.active || Boolean(cmeData?.rows?.length);
     if (!hasAnyLayerData) {
       card.classList.add('hidden');
       body.innerHTML = '';
@@ -1733,18 +1827,39 @@ const DashboardRenderer = (() => {
       const dInstQ = wf.instC2 - wf.instC0;
       const dInstV = wf.instV2 - wf.instV0;
       rowsHtml.push(`<tr class="wf-row-sub">
-        <td>+ Instrumentais CME Nominais (Extravio · escopo separado)${safe(instLoadWarn)}</td>
+        <td>+ Instrumentais CME Nominais (P1 + P2 + Onda 3 — confirmados pelos gestores)${safe(instLoadWarn)}</td>
         <td class="num">${wf.instC2.toLocaleString('pt-BR')} ${fmtDeltaQ(dInstQ)}</td>
         <td class="num">${brl(wf.instV2)} ${fmtDeltaV(dInstV)}</td>
         <td class="num">${pctStr(wf.instV2, wf.instBaseVal)}</td>
       </tr>`);
 
+      if (l4CmeDefense.active) {
+        const dL4Q = wf.instC4 - wf.instC2;
+        const dL4V = wf.instV4 - wf.instV2;
+        const instDefLbl = l4CmeDefense.mode === 'aceito'
+          ? '+ Instrumentais CME — Aceito SESA (< 80 VRTE + Coletivo)'
+          : '+ Instrumentais CME — Defesa SESA (Projetado · < 80 VRTE + Coletivo)';
+        rowsHtml.push(`<tr class="wf-row-defesa ${activeLayer === 4 ? 'active' : ''}" data-wf-layer="4">
+          <td>${safe(instDefLbl)}${safe(instLoadWarn)}</td>
+          <td class="num">${wf.instC4.toLocaleString('pt-BR')} ${fmtDeltaQ(dL4Q)}</td>
+          <td class="num">${brl(wf.instV4)} ${fmtDeltaV(dL4V)}</td>
+          <td class="num">${pctStr(wf.instV4, wf.instBaseVal)}</td>
+        </tr>`);
+      }
+
       const globalBaseV = wf.regBaseVal + wf.instBaseVal;
       const activeRegIdx = Math.min(3, Math.max(0, activeLayer));
-      const globalRecQ = wf.regC[activeRegIdx] + (activeLayer >= 2 ? wf.instC2 : wf.instC0);
-      const globalRecV = wf.regV[activeRegIdx] + (activeLayer >= 2 ? wf.instV2 : wf.instV0);
+      const instActiveQ = activeLayer >= 4 && l4CmeDefense.active
+        ? wf.instC4
+        : (activeLayer >= 2 ? wf.instC2 : wf.instC0);
+      const instActiveV = activeLayer >= 4 && l4CmeDefense.active
+        ? wf.instV4
+        : (activeLayer >= 2 ? wf.instV2 : wf.instV0);
+      const globalRecQ = wf.regC[activeRegIdx] + instActiveQ;
+      const globalRecV = wf.regV[activeRegIdx] + instActiveV;
+      const globalC = activeLayer >= 4 && l4CmeDefense.active ? 4 : activeRegIdx;
       rowsHtml.push(`<tr class="wf-row-global">
-        <td>Subtotal Global Extravio SESA (Regulares C${activeRegIdx} + Instrumentais CME)</td>
+        <td>Subtotal Global Extravio SESA (Regulares C${activeRegIdx} + Instrumentais CME C${globalC})</td>
         <td class="num">${globalRecQ.toLocaleString('pt-BR')} / ${(wf.regBaseCount + wf.instBaseCount).toLocaleString('pt-BR')}</td>
         <td class="num">${brl(globalRecV)}</td>
         <td class="num">${pctStr(globalRecV, globalBaseV)}</td>
@@ -1776,7 +1891,7 @@ const DashboardRenderer = (() => {
     const tot = cmeData?.totals || null;
     const nom = cmeData?.nominalStats || null;
 
-    if (rows.length === 0 && l2CmeMap.size === 0 && !nom?.p1Total && !nom?.p2Total) {
+    if (rows.length === 0 && l2CmeMap.size === 0 && !l4CmeDefense.active && !nom?.p1Total && !nom?.p2Total && !nom?.o3Total) {
       sec.classList.add('hidden');
       return;
     }
@@ -1800,6 +1915,11 @@ const DashboardRenderer = (() => {
     const p1Tot = Number(nom?.p1Total || 0);
     const p2App = Number(nom?.p2Approved || 0);
     const p2Tot = Number(nom?.p2Total || 0);
+    const o3App = Number(nom?.o3Approved || 0);
+    const o3Tot = Number(nom?.o3Total || 0);
+    const nomTot = p1Tot + p2Tot + o3Tot;
+    const nomApp = p1App + p2App + o3App;
+    const nomRem = Math.max(0, nomTot - nomApp);
     const fieldInst = Number(nom?.fieldFoundInst || 0);
 
     if (badgeEl) {
@@ -1809,11 +1929,22 @@ const DashboardRenderer = (() => {
     }
 
     let cmeApprovedVal = 0;
-    if (instSorted.length > 0 && l2CmeMap.size > 0) {
+    const nomPendExtMap = new Map();
+    if (instSorted.length > 0) {
       for (const a of instSorted) {
-        if (l2CmeMap.has(String(a.CODIGO))) cmeApprovedVal += Number(a.VALOR_BRUTO || 0) || 0;
+        const cod = String(a.CODIGO);
+        if (l2CmeMap.has(cod)) cmeApprovedVal += Number(a.VALOR_BRUTO || 0) || 0;
+        const inGestorScope = l4ExcludedNominalSet.size > 0
+          ? l4ExcludedNominalSet.has(cod)
+          : (Number(a.VALOR_BRUTO || 0) >= 1000);
+        if (inGestorScope && a.SESA_STATUS === 'C' && getEffectiveStatus(cod, true, 2) === 'pending') {
+          const key = getSesaDedupKey(a);
+          if (!nomPendExtMap.has(key)) nomPendExtMap.set(key, Number(a.VALOR_BRUTO || 0) || 0);
+        }
       }
     }
+    let nomPendVal = 0;
+    nomPendExtMap.forEach((v) => { nomPendVal += v; });
 
     const vrteMain = peqVal > 0
       ? `${peqVal.toLocaleString('pt-BR')} < 80 VRTE`
@@ -1822,6 +1953,12 @@ const DashboardRenderer = (() => {
       ? `${imobVal.toLocaleString('pt-BR')} Imobilizados · Baixa em lote < 80 VRTE`
       : 'Baixa/reclassificação em lote (< 80 VRTE) + Exaustão 2012–2014';
 
+    const nomCardTitle = o3Tot > 0 ? 'Conferência Nominal P1 / P2 / Onda 3' : 'Conferência Nominal P1 / P2';
+    const o3SubPart = o3Tot > 0 ? ` · O3: ${o3App}/${o3Tot}` : '';
+    const gestorSaldoHtml = (nomTot > 0 || nomPendExtMap.size > 0)
+      ? `<small style="color:#3730a3;font-weight:700">Saldo com gestores: Restam ${nomRem.toLocaleString('pt-BR')} de ${nomTot.toLocaleString('pt-BR')}${instSorted.length > 0 ? ` · Pend. Extravio: ${brl(nomPendVal)}` : (nomRem > 0 ? ' · carregando R$...' : '')}</small>`
+      : '';
+
     kpisEl.innerHTML = `
       <div class="cme-kpi">
         <span>Físico CME × MV × SESA</span>
@@ -1829,9 +1966,10 @@ const DashboardRenderer = (() => {
         <small>${tot ? `${pac.toLocaleString('pt-BR')} pacotes · MV: ${mvUn.toLocaleString('pt-BR')} · SESA: ${sesaUn.toLocaleString('pt-BR')} únicos` : 'Aguardando CONCILIACAO_CME'}</small>
       </div>
       <div class="cme-kpi" style="border-color:#a5b4fc;background:#eef2ff">
-        <span>Conferência Nominal P1 / P2</span>
-        <b>${(p1App + p2App).toLocaleString('pt-BR')} / ${(p1Tot + p2Tot).toLocaleString('pt-BR')}</b>
-        <small>P1: ${p1App}/${p1Tot} · P2: ${p2App}/${p2Tot} · +${fieldInst} campo${cmeApprovedVal > 0 ? ` (${brl(cmeApprovedVal)})` : ''}</small>
+        <span>${safe(nomCardTitle)}</span>
+        <b>${nomApp.toLocaleString('pt-BR')} / ${nomTot.toLocaleString('pt-BR')}</b>
+        <small>P1: ${p1App}/${p1Tot} · P2: ${p2App}/${p2Tot}${safe(o3SubPart)} · +${fieldInst} campo${cmeApprovedVal > 0 ? ` (${brl(cmeApprovedVal)})` : ''}</small>
+        ${gestorSaldoHtml}
       </div>
       <div class="cme-kpi" style="border-color:#86efac;background:#f0fdf4">
         <span>Subsídio 80 VRTE &amp; Onda Zero</span>
@@ -1999,7 +2137,7 @@ const DashboardRenderer = (() => {
     let dispMissing = Number(t.totalMissing || 0);
     let dispPending = Number(t.totalPending || 0);
     let dispPct = Number(t.pctConcluido || 0);
-    let cntC1 = 0, cntSp = 0, cntCme = 0, cntJustifAcc = 0, cntPhys = 0;
+    let cntC1 = 0, cntSp = 0, cntCme = 0, cntJustifAcc = 0, cntDefesaSesa = 0, cntSanMv = 0, cntPhys = 0;
 
     if (activeList.length > 0) {
       let conf = 0, div = 0, miss = 0, pend = 0;
@@ -2011,13 +2149,15 @@ const DashboardRenderer = (() => {
         else if (st === 'conciliado_sp') cntSp++;
         else if (st === 'conferido_cme') cntCme++;
         else if (st === 'justif_aceita') cntJustifAcc++;
+        else if (st === 'defesa_sesa_cme') cntDefesaSesa++;
+        else if (st === 'saneamento_mv_cme') cntSanMv++;
         else if (st === 'missing') miss++;
         else pend++;
       }
       dispTotalBase = activeList.length;
       dispConferido = conf + cntC1;
       dispDivergente = div;
-      dispCounted = conf + div + cntC1 + cntSp + cntCme + cntJustifAcc;
+      dispCounted = conf + div + cntC1 + cntSp + cntCme + cntJustifAcc + cntDefesaSesa + cntSanMv;
       dispMissing = miss;
       dispPending = pend;
       const done = dispCounted + miss;
@@ -2037,13 +2177,17 @@ const DashboardRenderer = (() => {
 
     const brkEl = $('dashLayerBreakdown');
     if (brkEl) {
-      if (activeLayer > 0 && (cntC1 + cntSp + cntCme + cntJustifAcc + l1RevertedSet.size + l1ReclassifiedFoundSet.size) > 0) {
+      if (activeLayer > 0 && (cntC1 + cntSp + cntCme + cntJustifAcc + cntDefesaSesa + cntSanMv + l1RevertedSet.size + l1ReclassifiedFoundSet.size) > 0) {
         const parts = [`Achado físico: ${cntPhys.toLocaleString('pt-BR')}`];
         if (cntC1 > 0) parts.push(`Saneado C1: +${cntC1.toLocaleString('pt-BR')}`);
         if (l1RevertedSet.size > 0) parts.push(`Estornados C1: -${l1RevertedSet.size.toLocaleString('pt-BR')}`);
         if (cntSp > 0) parts.push(`Concil. S/P: +${cntSp.toLocaleString('pt-BR')}`);
         if (cntCme > 0) parts.push(`Nominal CME: +${cntCme.toLocaleString('pt-BR')}`);
         if (cntJustifAcc > 0) parts.push(`Justif. Aceita: +${cntJustifAcc.toLocaleString('pt-BR')}`);
+        if (cntDefesaSesa > 0) {
+          parts.push(`${l4CmeDefense.mode === 'aceito' ? 'Aceito SESA (CME)' : 'Defesa SESA (CME)'}: +${cntDefesaSesa.toLocaleString('pt-BR')}`);
+        }
+        if (cntSanMv > 0) parts.push(`Saneam. MV (CME): +${cntSanMv.toLocaleString('pt-BR')}`);
         brkEl.textContent = `Camada ${activeLayer}: ${parts.join(' · ')}`;
         brkEl.classList.remove('hidden');
       } else {
@@ -2402,6 +2546,39 @@ const DashboardRenderer = (() => {
         jumpLabel: ''
       };
     }
+    if (layer >= 4 && l4CmeDefense.active && instByCodigoMap.has(cod)) {
+      const effInst = getEffectiveStatus(cod, true, layer);
+      if (effInst === 'defesa_sesa_cme') {
+        return {
+          camada: 'C4-CME',
+          tipoAjuste: 'DEFESA_COLETIVA_SESA_CME',
+          ajusteId: l4CmeDefense.ajusteId || 'AJ-CME-DEFESA-SESA',
+          refVinculo: '',
+          statusLabel: l4CmeDefense.mode === 'aceito'
+            ? 'Aceito SESA (CME < 80 VRTE / Coletivo)'
+            : 'Em Defesa SESA (CME < 80 VRTE / Coletivo)',
+          setorEncontrado: '',
+          estadoConservacao: '',
+          obs: l4CmeDefense.obs || 'Baixa < 80 VRTE / Conciliação Coletiva CME perante a SESA.',
+          jumpCodigo: '',
+          jumpLabel: ''
+        };
+      }
+      if (effInst === 'saneamento_mv_cme') {
+        return {
+          camada: 'C4-CME',
+          tipoAjuste: 'DEFESA_COLETIVA_SESA_CME',
+          ajusteId: l4CmeDefense.ajusteId || 'AJ-CME-DEFESA-SESA',
+          refVinculo: '',
+          statusLabel: 'Saneamento Interno MV (CME)',
+          setorEncontrado: '',
+          estadoConservacao: '',
+          obs: 'Instrumental sem vínculo SESA (Só no MV — R$ 0,00 na SESA), enquadrado em saneamento interno MV.',
+          jumpCodigo: '',
+          jumpLabel: ''
+        };
+      }
+    }
     return null;
   }
 
@@ -2494,13 +2671,15 @@ const DashboardRenderer = (() => {
 
     const combinedItems = officialItems.concat(sectorSesaOnly, sectorNoTagRem, sectorNoTagAbs);
 
-    let cntPending = 0, cntFound = 0, cntMissing = 0, cntConcSp = 0, cntConfCme = 0, cntJustifAcc = 0;
+    let cntPending = 0, cntFound = 0, cntMissing = 0, cntConcSp = 0, cntConfCme = 0, cntJustifAcc = 0, cntDefesaSesa = 0, cntSanMv = 0;
     for (const a of officialItems) {
       const st = getItemStatus(String(a.CODIGO), a._source === 'inst');
       if (st === 'found' || st === 'divergent' || st === 'saneado_c1') cntFound++;
       else if (st === 'conciliado_sp') cntConcSp++;
       else if (st === 'conferido_cme') cntConfCme++;
       else if (st === 'justif_aceita') cntJustifAcc++;
+      else if (st === 'defesa_sesa_cme') cntDefesaSesa++;
+      else if (st === 'saneamento_mv_cme') cntSanMv++;
       else if (st === 'missing') cntMissing++;
       else cntPending++;
     }
@@ -2522,6 +2701,11 @@ const DashboardRenderer = (() => {
     if ($('legConcSp')) $('legConcSp').textContent = cntConcSp.toLocaleString('pt-BR');
     if ($('legConfCme')) $('legConfCme').textContent = cntConfCme.toLocaleString('pt-BR');
     if ($('legJustifAcc')) $('legJustifAcc').textContent = cntJustifAcc.toLocaleString('pt-BR');
+    if ($('legDefesaSesa')) $('legDefesaSesa').textContent = cntDefesaSesa.toLocaleString('pt-BR');
+    if ($('legDefesaSesaLbl')) {
+      $('legDefesaSesaLbl').textContent = l4CmeDefense.mode === 'aceito' ? 'Aceito SESA' : 'Defesa SESA';
+    }
+    if ($('legSanMv')) $('legSanMv').textContent = cntSanMv.toLocaleString('pt-BR');
     if ($('legNoTagAbs')) $('legNoTagAbs').textContent = sectorNoTagAbs.length.toLocaleString('pt-BR');
 
     const toggleLegBtn = (filterKey, show) => {
@@ -2531,6 +2715,8 @@ const DashboardRenderer = (() => {
     toggleLegBtn('conciliado_sp', activeLayer >= 2 && (cntConcSp > 0 || statusFilter === 'conciliado_sp'));
     toggleLegBtn('conferido_cme', activeLayer >= 2 && (cntConfCme > 0 || statusFilter === 'conferido_cme'));
     toggleLegBtn('justif_aceita', activeLayer >= 3 && (cntJustifAcc > 0 || statusFilter === 'justif_aceita'));
+    toggleLegBtn('defesa_sesa_cme', activeLayer >= 4 && (cntDefesaSesa > 0 || statusFilter === 'defesa_sesa_cme'));
+    toggleLegBtn('saneamento_mv_cme', activeLayer >= 4 && (cntSanMv > 0 || statusFilter === 'saneamento_mv_cme'));
     toggleLegBtn('notag_absorbed', activeLayer >= 2 && (sectorNoTagAbs.length > 0 || statusFilter === 'notag_absorbed'));
 
     const extraParts = [];
@@ -2573,6 +2759,8 @@ const DashboardRenderer = (() => {
       if (statusFilter === 'conciliado_sp') return st === 'conciliado_sp';
       if (statusFilter === 'conferido_cme') return st === 'conferido_cme';
       if (statusFilter === 'justif_aceita') return st === 'justif_aceita';
+      if (statusFilter === 'defesa_sesa_cme') return st === 'defesa_sesa_cme';
+      if (statusFilter === 'saneamento_mv_cme') return st === 'saneamento_mv_cme';
       if (statusFilter === 'missing') return st === 'missing';
       return st === 'pending';
     });
@@ -2658,6 +2846,8 @@ const DashboardRenderer = (() => {
         else if (st === 'conciliado_sp') ctx.fillStyle = '#06b6d4';
         else if (st === 'conferido_cme') ctx.fillStyle = '#6366f1';
         else if (st === 'justif_aceita') ctx.fillStyle = '#db2777';
+        else if (st === 'defesa_sesa_cme') ctx.fillStyle = '#0f766e';
+        else if (st === 'saneamento_mv_cme') ctx.fillStyle = '#64748b';
         else if (st === 'missing') ctx.fillStyle = '#d97706';
         else ctx.fillStyle = '#dc2626';
       }
@@ -2808,16 +2998,22 @@ const DashboardRenderer = (() => {
   }
 
   function setActiveLayer(layerNum) {
-    const target = Math.max(0, Math.min(3, Math.floor(Number(layerNum) || 0)));
+    const target = Math.max(0, Math.min(4, Math.floor(Number(layerNum) || 0)));
+    if (target === 4 && !l4CmeDefense.active) return;
     if (target === activeLayer) return;
     activeLayer = target;
     sectorStatsCache = null;
-    if (activeLayer === 0 && (statusFilter === 'conciliado_sp' || statusFilter === 'conferido_cme' || statusFilter === 'justif_aceita' || statusFilter === 'notag_absorbed')) {
+    if (activeLayer === 0 && (statusFilter === 'conciliado_sp' || statusFilter === 'conferido_cme' || statusFilter === 'justif_aceita' || statusFilter === 'notag_absorbed' || statusFilter === 'defesa_sesa_cme' || statusFilter === 'saneamento_mv_cme')) {
       statusFilter = 'all';
     } else if (activeLayer < 2 && (statusFilter === 'conciliado_sp' || statusFilter === 'conferido_cme' || statusFilter === 'notag_absorbed')) {
       statusFilter = 'all';
     } else if (activeLayer < 3 && statusFilter === 'justif_aceita') {
       statusFilter = 'all';
+    } else if (activeLayer < 4 && (statusFilter === 'defesa_sesa_cme' || statusFilter === 'saneamento_mv_cme')) {
+      statusFilter = 'all';
+    }
+    if (activeLayer >= 4 && !instLoaded) {
+      ensureInstrumentaisLoaded().catch(() => {});
     }
     renderAll();
   }
@@ -2928,6 +3124,7 @@ const DashboardRenderer = (() => {
     return {
       ready: catalogSorted.length > 0 && Boolean(lastApiData),
       activeLayer,
+      l4DefenseMode: l4CmeDefense.mode,
       inventory: lastApiData?.inventory || {},
       serverTime: lastApiData?.serverTime || '',
       catalogSorted,
@@ -3072,7 +3269,9 @@ const DashboardExporter = (() => {
     saneado_c1: 'Localizado (Saneado C1)',
     conciliado_sp: 'Conciliado (Sem Plaqueta)',
     conferido_cme: 'Conferido Nominal (CME)',
-    justif_aceita: 'Justificado Aceito (C3)'
+    justif_aceita: 'Justificado Aceito (C3)',
+    defesa_sesa_cme: 'Em Defesa SESA (CME — C4)',
+    saneamento_mv_cme: 'Saneamento Interno MV (CME — C4)'
   };
 
   function getOfficialSesaLabel(code) {
@@ -3163,6 +3362,9 @@ const DashboardExporter = (() => {
         if (!matchesJustifFilter(justifFilter, codStr, isPhysLoc, snap)) continue;
 
         const posMeta = buildPosExportMeta(codStr, false, snap);
+        const rowStLabel = st === 'defesa_sesa_cme'
+          ? (snap.l4DefenseMode === 'aceito' ? 'Aceito SESA (CME — C4)' : 'Em Defesa SESA (CME — C4)')
+          : (OFFICIAL_STATUS_LABELS[st] || 'Pendente');
         rows.push({
           plaqueta: a.PLAQUETA || '',
           bem: a.BEM || '',
@@ -3170,7 +3372,7 @@ const DashboardExporter = (() => {
           localidade: a.LOCALIDADE || '',
           codigoMv: codStr,
           statusKey: st,
-          statusLabel: OFFICIAL_STATUS_LABELS[st] || 'Pendente',
+          statusLabel: rowStLabel,
           categoria: isInst ? 'Instrumental' : 'Regular',
           sesaStatusCode: a.SESA_STATUS || 'N',
           sesaStatusLabel: getOfficialSesaLabel(a.SESA_STATUS),
@@ -3206,7 +3408,7 @@ const DashboardExporter = (() => {
           else if (status === 'conciliado_sp' && sst !== 'conciliado_sp') continue;
           else if (status === 'justif_aceita' && sst !== 'justif_aceita') continue;
           else if (status === 'saneado_c1' && sst !== 'saneado_c1') continue;
-          else if (status === 'divergent' || status === 'missing' || status === 'conferido_cme') continue;
+          else if (status === 'divergent' || status === 'missing' || status === 'conferido_cme' || status === 'defesa_sesa_cme' || status === 'saneamento_mv_cme') continue;
         }
         if (!matchesJustifFilter(justifFilter, codStr, isPhysFound, snap)) continue;
 
@@ -3321,6 +3523,8 @@ const DashboardExporter = (() => {
       conciliado_sp: 'CONCILIADOS_SP',
       conferido_cme: 'CONFERIDOS_CME',
       justif_aceita: 'JUSTIF_ACEITAS',
+      defesa_sesa_cme: 'DEFESA_SESA_CME',
+      saneamento_mv_cme: 'SANEAMENTO_MV_CME',
       notag: 'SEM_PLAQUETA',
       notag_absorbed: 'SEM_PLAQUETA_ABSORVIDA'
     };
@@ -3466,7 +3670,10 @@ const DashboardExporter = (() => {
     const layerBanner = $('expLayerBanner');
     if (layerBanner) {
       if (activeLayer > 0) {
-        layerBanner.textContent = `Exportando visão da Camada ${activeLayer} (inclui colunas CAMADA_POS, TIPO_AJUSTE_POS, CODIGO_SP_VINCULADO e STATUS_POS_INVENTARIO).`;
+        const l4Ctx = activeLayer === 4
+          ? (snap?.l4DefenseMode === 'aceito' ? ' · Homologado — Aceito SESA' : ' · Cenário projetado — Em defesa SESA')
+          : '';
+        layerBanner.textContent = `Exportando visão da Camada ${activeLayer}${l4Ctx} (inclui colunas CAMADA_POS, TIPO_AJUSTE_POS, CODIGO_SP_VINCULADO e STATUS_POS_INVENTARIO).`;
         layerBanner.classList.remove('hidden');
       } else {
         layerBanner.textContent = '';
@@ -7555,6 +7762,12 @@ if ($('dashWaterfallBody')) {
   });
 }
 $('dashToggleInst').onchange = (e) => DashboardRenderer.toggleIncludeInstrumentais(e.target.checked);
+if ($('btnOpenInstFromL4')) {
+  $('btnOpenInstFromL4').onclick = () => {
+    if ($('dashToggleInst')) $('dashToggleInst').checked = true;
+    DashboardRenderer.toggleIncludeInstrumentais(true);
+  };
+}
 document.addEventListener('fullscreenchange', () => DashboardRenderer.onFullscreenChange());
 
 let resizeDashTimer = null;
