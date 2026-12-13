@@ -53,6 +53,8 @@ button:disabled{opacity:.5;cursor:not-allowed}
 .pill.info{background:#dbeafe;color:#1d4ed8}
 .pill.sesa-pat{background:#dcfce7;color:#166534}
 .pill.sesa-ext{background:#fef3c7;color:#92400e;border:1px solid #f59e0b}
+.pill.sesa-ext-pend{background:#fff7ed;color:#9a3412;border:1px solid #fb923c}
+.pill.sesa-risk{background:#fdeceb;color:#991b1b;border:1px solid #f87171}
 .pill.sesa-mv{background:#e2e8f0;color:#334155}
 .pill.sesa-only{background:#ede9fe;color:#5b21b6;border:1px solid #c4b5fd}
 .notag-panel{margin-top:10px;padding:12px;border-radius:12px;background:#eff6ff;border:1px solid #bfdbfe}
@@ -125,14 +127,22 @@ footer{font-size:11px;color:#63756f;text-align:center;padding:8px 12px 24px}
 .scandisk-search{display:flex;gap:6px;margin-bottom:8px}
 .scandisk-search input{min-height:38px;padding:8px 10px;font-size:14px}
 .scandisk-search button{min-height:38px;padding:8px 12px;font-size:13px;white-space:nowrap}
-.sesa-thermo-head{display:flex;justify-content:space-between;align-items:baseline;gap:8px;font-size:12px;font-weight:700;color:#78350f}
-.sesa-thermo-bar{width:100%;height:12px;background:#fef3c7;border:1px solid #f59e0b;border-radius:99px;overflow:hidden;margin:6px 0}
-.sesa-thermo-fill{height:100%;background:linear-gradient(90deg,#d97706,#16a34a);width:0%;transition:width .3s ease}
+.sesa-thermo-head{display:flex;justify-content:space-between;align-items:baseline;gap:8px;font-size:12px;font-weight:700;color:#123b35}
+.sesa-thermo-bar{width:100%;height:12px;background:#e4eeea;border:1px solid #b9d4cb;border-radius:99px;overflow:hidden;margin:6px 0}
+.sesa-thermo-fill{height:100%;background:linear-gradient(90deg,#0f766e,#16a34a);width:0%;transition:width .3s ease}
 .sesa-quads{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-top:8px}
-.sesa-quad{background:#fff;border:1px solid #dbe5e1;border-radius:10px;padding:9px}
+.sesa-quad{background:#fff;border:1px solid #dbe5e1;border-radius:10px;padding:9px;text-align:left;width:100%;min-height:0;font-weight:500;display:block}
+.sesa-quad.is-clickable{cursor:pointer;transition:border-color .15s,box-shadow .15s}
+.sesa-quad.is-clickable:hover{border-color:#146b55;box-shadow:0 2px 8px rgba(20,107,85,.14)}
+.sesa-quad-top{display:flex;justify-content:space-between;align-items:baseline;gap:6px;margin-bottom:2px}
+.sesa-quad-top span{margin-bottom:0}
+.sesa-quad-cta{font-style:normal;font-size:10px;font-weight:700;color:#146b55;white-space:nowrap}
 .sesa-quad b{display:block;font-size:16px;color:#172b28}
 .sesa-quad span{display:block;font-size:11px;font-weight:700;color:#36534c;margin-bottom:2px}
-.sesa-quad small{display:block;font-size:11px;color:#60736e;line-height:1.3;margin-top:2px}
+.sesa-quad small{display:block;font-size:11px;color:#60736e;line-height:1.35;margin-top:2px}
+.sesa-risk-val{display:block;color:#b91c1c;font-weight:700;margin-top:2px}
+.sesa-open-val{display:block;color:#92400e;font-weight:650;margin-top:2px}
+.sesa-only-pend{display:block;color:#6d28d9;font-weight:650;margin-top:2px}
 .dash-inst-toggle{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:650;color:#174d40;background:#e8f1ee;padding:5px 10px;border-radius:99px;cursor:pointer}
 .dash-inst-toggle input{width:16px;height:16px;min-height:0;margin:0;accent-color:#146b55}
 .sesa-filter-bar{display:flex;gap:5px;flex-wrap:wrap;margin-bottom:8px}
@@ -198,6 +208,8 @@ body.tv-mode .progress-track,body.tv-mode .sesa-thermo-bar{height:16px}
 body.tv-mode .sector-list{max-height:58vh}
 body.tv-mode .waterfall-table{font-size:14px}
 body.tv-mode .waterfall-table th,body.tv-mode .waterfall-table td{padding:8px 10px}
+body.tv-mode .wf-scope-btn{font-size:13px;padding:6px 12px;min-height:34px}
+body.tv-mode .wf-subnote{font-size:12px}
 body.tv-mode .cme-kpi b{font-size:22px}
 body.tv-mode .layer-defense-banner{font-size:14px;padding:9px 14px}
 
@@ -213,6 +225,10 @@ body.tv-mode .layer-defense-banner{font-size:14px;padding:9px 14px}
 .waterfall-card{margin-bottom:12px}
 .waterfall-head{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px}
 .waterfall-head h2{margin:0;font-size:15px}
+.wf-head-left{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.wf-scope-tabs{display:inline-flex;gap:4px;flex-wrap:wrap;padding:3px;border-radius:99px;background:#eef5f2;border:1px solid #cddad6}
+.wf-scope-btn{padding:4px 10px;min-height:28px;font-size:11px;border-radius:99px;border:0;background:transparent;color:#36534c;font-weight:700;cursor:pointer}
+.wf-scope-btn.active{background:#123b35;color:#fff}
 .waterfall-wrap{overflow-x:auto}
 .waterfall-table{width:100%;border-collapse:collapse;font-size:12px}
 .waterfall-table th,.waterfall-table td{padding:6px 8px;border-bottom:1px solid #e4ece9;text-align:left;vertical-align:middle}
@@ -223,8 +239,15 @@ body.tv-mode .layer-defense-banner{font-size:14px;padding:9px 14px}
 .wf-row.active{background:#eef8f4;font-weight:700}
 .wf-row.active td:first-child{box-shadow:inset 3px 0 0 #146b55}
 .wf-row-open td{color:#7f1d1d;background:#fef2f2}
+.wf-row-open.is-clickable{cursor:pointer}
+.wf-row-open.is-clickable:hover td{background:#fee2e2}
+.wf-row-sesa-only td{background:#faf5ff;color:#5b21b6}
+.wf-row-sesa-only.is-clickable{cursor:pointer}
+.wf-row-sesa-only.is-clickable:hover td{background:#f3e8ff}
 .wf-row-sub td{background:#f5f3ff;color:#3730a3}
 .wf-row-global td{background:#f1f5f9;font-weight:700;border-top:2px solid #cbd5e1}
+.wf-subnote{display:block;font-size:10px;font-weight:500;color:#60736e;margin-top:2px}
+.wf-footnote{margin:6px 0 0;font-size:11px;color:#475e58;line-height:1.4}
 .wf-delta{font-size:11px;font-weight:700;margin-left:4px;color:#0f766e}
 .wf-delta.neg{color:#b91c1c}
 .kpi-layer-breakdown{margin-top:8px;padding:7px 10px;border-radius:9px;background:#eef6f4;border:1px solid #cde2dc;font-size:11px;color:#1c4b40;line-height:1.45}
@@ -578,8 +601,15 @@ body.tv-mode .layer-defense-banner{font-size:14px;padding:9px 14px}
 
     <div id="dashWaterfallCard" class="dash-subcard waterfall-card hidden">
       <div class="waterfall-head">
-        <h2>Ponte Executiva SESA — Extravio 897130201</h2>
-        <span id="dashWaterfallScopeTag" class="pill warn">Regulares MV: 10.126 únicos · R$ 59.365.639,65</span>
+        <div class="wf-head-left">
+          <h2 id="dashWaterfallTitle">Ponte Executiva SESA — Base SESA Total</h2>
+          <div id="dashWaterfallScopeTabs" class="wf-scope-tabs" role="group" aria-label="Escopo da Ponte SESA">
+            <button type="button" class="wf-scope-btn active" data-wf-scope="total" aria-pressed="true">Base SESA Total</button>
+            <button type="button" class="wf-scope-btn" data-wf-scope="extravio" aria-pressed="false">Extravio 897130201</button>
+            <button type="button" class="wf-scope-btn" data-wf-scope="patrimonial" aria-pressed="false">Patrimonial Ativo</button>
+          </div>
+        </div>
+        <span id="dashWaterfallScopeTag" class="pill ok">Base SESA Total: 17.884 únicos · R$ 73.903.674,03</span>
       </div>
       <div id="dashWaterfallBody" class="waterfall-wrap"></div>
     </div>
@@ -609,32 +639,32 @@ body.tv-mode .layer-defense-banner{font-size:14px;padding:9px 14px}
 
         <div class="dash-subcard">
           <div class="sesa-thermo-head">
-            <span>Conciliação SESA &amp; Extravio (897130201)</span>
+            <span id="dashSesaThermoTitle">Conciliação Base SESA Total</span>
             <span id="dashSesaExtPct">0%</span>
           </div>
           <div class="sesa-thermo-bar"><div id="dashSesaExtFill" class="sesa-thermo-fill"></div></div>
-          <p id="dashSesaExtHeadline" class="hint" style="margin:2px 0 0">Extravio recuperado: 0 / 10.126 (R$ 0,00)</p>
+          <p id="dashSesaExtHeadline" class="hint" style="margin:2px 0 0">Base SESA comprovada: 0 / 11.976 (R$ 0,00)</p>
           <div class="sesa-quads">
-            <div class="sesa-quad">
-              <span>SESA Patrimonial</span>
+            <button type="button" id="dashQuadPat" class="sesa-quad is-clickable" data-sesa-jump="P" title="Filtrar Patrimonial SESA Pendentes no ScanDisk">
+              <div class="sesa-quad-top"><span>SESA Patrimonial</span><em class="sesa-quad-cta tv-hide">↗ Pendentes</em></div>
               <b id="dashQPat">0 / 0</b>
               <small id="dashQPatSub">Confirmados em campo</small>
-            </div>
-            <div class="sesa-quad" style="border-color:#f59e0b;background:#fffbeb">
-              <span>SESA Extravio (897130201)</span>
+            </button>
+            <button type="button" id="dashQuadExt" class="sesa-quad is-clickable" data-sesa-jump="C" style="border-color:#f59e0b;background:#fffbeb" title="Filtrar Extravio 897130201 Pendentes no ScanDisk">
+              <div class="sesa-quad-top"><span>SESA Extravio (897130201)</span><em class="sesa-quad-cta tv-hide">↗ Pendentes</em></div>
               <b id="dashQExt">0 / 0</b>
               <small id="dashQExtSub">R$ 0,00 recuperados</small>
-            </div>
+            </button>
             <div class="sesa-quad">
               <span>Só no MV</span>
               <b id="dashQMv">0 / 0</b>
               <small id="dashQMvSub">Sem vínculo SESA</small>
             </div>
-            <div class="sesa-quad" style="border-color:#c4b5fd;background:#f5f3ff">
-              <span>Só na SESA</span>
+            <button type="button" id="dashQuadSesaOnly" class="sesa-quad is-clickable" data-sesa-jump="sesa_only" style="border-color:#c4b5fd;background:#f5f3ff" title="Filtrar Só na SESA Pendentes no ScanDisk">
+              <div class="sesa-quad-top"><span>Só na SESA</span><em class="sesa-quad-cta tv-hide">↗ Pendentes</em></div>
               <b id="dashQSesaOnly">0 / 309</b>
               <small id="dashQSesaOnlySub">309 pendentes</small>
-            </div>
+            </button>
           </div>
         </div>
 
@@ -740,6 +770,7 @@ body.tv-mode .layer-defense-banner{font-size:14px;padding:9px 14px}
       <div class="exp-presets">
         <button type="button" class="exp-preset-btn" id="btnExpPresetPending">🎯 Só Pendentes</button>
         <button type="button" class="exp-preset-btn" id="btnExpPresetExtravio">🚨 Extravio 897130201 Pendente</button>
+        <button type="button" class="exp-preset-btn" id="btnExpPresetPatRisk">🛡️ Patrimonial em Risco</button>
       </div>
 
       <div class="exp-grid">

@@ -1168,6 +1168,7 @@ const DashboardRenderer = (() => {
 
   // Ciclo F: Camadas Pós-Inventário & CME
   let activeLayer = 0; // 0 (Foto Física) | 1 (+ Saneamento) | 2 (+ S/P & CME) | 3 (+ Justif. Aceitas) | 4 (+ Defesa SESA CME)
+  let waterfallScope = 'total'; // total | extravio | patrimonial
   let currentInvIdForLayer = '';
   let postInventory = null;
   let l1RevertedSet = new Set();
@@ -1303,7 +1304,7 @@ const DashboardRenderer = (() => {
     rebuildInstMap();
     instSorted = sortAssetsBySectorAndPlaqueta(INST_BASE);
     sectorStatsCache = null;
-    if (lastApiData && (includeInstrumentais || l2CmeMap.size > 0 || l4CmeDefense.active || (instFoundSet.size + instDivergentSet.size + instMissingSet.size) > 0)) {
+    if (lastApiData && (includeInstrumentais || waterfallScope === 'total' || waterfallScope === 'patrimonial' || l2CmeMap.size > 0 || l4CmeDefense.active || (instFoundSet.size + instDivergentSet.size + instMissingSet.size) > 0)) {
       renderAll();
     } else if (typeof DashboardExporter !== 'undefined' && DashboardExporter.isOpen()) {
       DashboardExporter.refreshPreviewOnly();
@@ -1591,7 +1592,8 @@ const DashboardRenderer = (() => {
     }));
 
     const hasInstActivity = (instFoundSet.size + instDivergentSet.size + instMissingSet.size + l2CmeMap.size) > 0 || l4CmeDefense.active;
-    if (hasInstActivity && !instLoaded) {
+    const needsInstForWaterfall = waterfallScope === 'total' || waterfallScope === 'patrimonial';
+    if ((hasInstActivity || needsInstForWaterfall) && !instLoaded) {
       ensureInstrumentaisLoaded().catch(() => {});
     }
 
@@ -1689,15 +1691,23 @@ const DashboardRenderer = (() => {
     }
   }
 
-  function computeWaterfallMetrics() {
-    const regExtMap = new Map();
+  function matchesWaterfallScope(sesaStatus, scope) {
+    if (scope === 'extravio') return sesaStatus === 'C';
+    if (scope === 'patrimonial') return sesaStatus === 'P';
+    return sesaStatus === 'C' || sesaStatus === 'P';
+  }
+
+  function computeWaterfallMetrics(scope = waterfallScope) {
+    const sc = (scope === 'extravio' || scope === 'patrimonial' || scope === 'total') ? scope : 'total';
+
+    const regMap = new Map();
     for (const a of catalogSorted) {
-      if (a.SESA_STATUS !== 'C') continue;
+      if (!matchesWaterfallScope(a.SESA_STATUS, sc)) continue;
       const key = getSesaDedupKey(a);
-      let entry = regExtMap.get(key);
+      let entry = regMap.get(key);
       if (!entry) {
         entry = { val: Number(a.VALOR_BRUTO || 0) || 0, r0: false, r1: false, r2: false, r3: false };
-        regExtMap.set(key, entry);
+        regMap.set(key, entry);
       }
       const cod = String(a.CODIGO);
       if (isResolvedStatus(getEffectiveStatus(cod, false, 0))) entry.r0 = true;
@@ -1710,7 +1720,7 @@ const DashboardRenderer = (() => {
     let regBaseVal = 0;
     const regC = [0, 0, 0, 0];
     const regV = [0, 0, 0, 0];
-    regExtMap.forEach((e) => {
+    regMap.forEach((e) => {
       regBaseCount++;
       regBaseVal += e.val;
       if (e.r0) { regC[0]++; regV[0] += e.val; }
@@ -1719,15 +1729,54 @@ const DashboardRenderer = (() => {
       if (e.r3) { regC[3]++; regV[3] += e.val; }
     });
 
-    const instExtMap = new Map();
+    const soMap = new Map();
+    const soBreakdown = { regCnt: 0, softCnt: 0, instCnt: 0, extCnt: 0, patCnt: 0, patVal: 0 };
+    for (const a of SESA_ONLY) {
+      const key = getSesaDedupKey(a);
+      let entry = soMap.get(key);
+      if (!entry) {
+        const val = Number(a.VALOR_BRUTO || 0) || 0;
+        entry = { val, r0: false, r1: false, r2: false, r3: false };
+        soMap.set(key, entry);
+        if (a.CATEGORIA_INVENTARIO === 'INSTRUMENTAL') soBreakdown.instCnt++;
+        else if (a.CATEGORIA_INVENTARIO === 'SOFTWARE_INTANGIVEL') soBreakdown.softCnt++;
+        else soBreakdown.regCnt++;
+        if (a.SESA_STATUS === 'P') {
+          soBreakdown.patCnt++;
+          soBreakdown.patVal += val;
+        } else {
+          soBreakdown.extCnt++;
+        }
+      }
+      const cod = String(a.CODIGO);
+      if (isSesaOnlyFound(cod, 0)) entry.r0 = true;
+      if (isSesaOnlyFound(cod, 1)) entry.r1 = true;
+      if (isSesaOnlyFound(cod, 2)) entry.r2 = true;
+      if (isSesaOnlyFound(cod, 3)) entry.r3 = true;
+    }
+
+    let soBaseCount = 0;
+    let soBaseVal = 0;
+    const soC = [0, 0, 0, 0];
+    const soV = [0, 0, 0, 0];
+    soMap.forEach((e) => {
+      soBaseCount++;
+      soBaseVal += e.val;
+      if (e.r0) { soC[0]++; soV[0] += e.val; }
+      if (e.r1) { soC[1]++; soV[1] += e.val; }
+      if (e.r2) { soC[2]++; soV[2] += e.val; }
+      if (e.r3) { soC[3]++; soV[3] += e.val; }
+    });
+
+    const instMap = new Map();
     if (instSorted.length > 0) {
       for (const a of instSorted) {
-        if (a.SESA_STATUS !== 'C') continue;
+        if (!matchesWaterfallScope(a.SESA_STATUS, sc)) continue;
         const key = getSesaDedupKey(a);
-        let entry = instExtMap.get(key);
+        let entry = instMap.get(key);
         if (!entry) {
           entry = { val: Number(a.VALOR_BRUTO || 0) || 0, r0: false, r2: false, r4: false };
-          instExtMap.set(key, entry);
+          instMap.set(key, entry);
         }
         const cod = String(a.CODIGO);
         if (isResolvedStatus(getEffectiveStatus(cod, true, 0))) entry.r0 = true;
@@ -1738,9 +1787,10 @@ const DashboardRenderer = (() => {
 
     let instBaseCount = 0;
     let instBaseVal = 0;
+    let instValLoading = false;
     let instC0 = 0, instV0 = 0, instC2 = 0, instV2 = 0, instC4 = 0, instV4 = 0;
-    if (instExtMap.size > 0) {
-      instExtMap.forEach((e) => {
+    if (instMap.size > 0) {
+      instMap.forEach((e) => {
         instBaseCount++;
         instBaseVal += e.val;
         if (e.r0) { instC0++; instV0 += e.val; }
@@ -1748,17 +1798,38 @@ const DashboardRenderer = (() => {
         if (e.r4) { instC4++; instV4 += e.val; }
       });
     } else if (CATALOG_META) {
-      instBaseCount = Math.max(0, Number(CATALOG_META.sesaExtravioUnicos || 0) - Number(CATALOG_META.sesaExtravioRegularesUnicos || 0));
-      instBaseVal = Math.max(0, Number(CATALOG_META.sesaExtravioValorBruto || 0) - Number(CATALOG_META.sesaExtravioRegularesValorBruto || 0));
+      const extInstFallbackCnt = Math.max(0, Number(CATALOG_META.sesaExtravioUnicos || 0) - Number(CATALOG_META.sesaExtravioRegularesUnicos || 0));
+      const extInstFallbackVal = Math.max(0, Number(CATALOG_META.sesaExtravioValorBruto || 0) - Number(CATALOG_META.sesaExtravioRegularesValorBruto || 0));
+      const regPatCntMeta = Number(CATALOG_META.regularesBreakdown?.P || 0);
+      const patInstFallbackCnt = Math.max(0, Number(CATALOG_META.sesaPatrimoniaisUnicos || 0) - regPatCntMeta);
+      if (sc === 'extravio') {
+        instBaseCount = extInstFallbackCnt;
+        instBaseVal = extInstFallbackVal;
+      } else if (sc === 'patrimonial') {
+        instBaseCount = patInstFallbackCnt;
+        instBaseVal = 0;
+        instValLoading = true;
+      } else {
+        instBaseCount = extInstFallbackCnt + patInstFallbackCnt;
+        instBaseVal = extInstFallbackVal;
+        instValLoading = true;
+      }
     }
 
     return {
+      scope: sc,
       regBaseCount,
       regBaseVal,
       regC,
       regV,
+      soBaseCount,
+      soBaseVal,
+      soC,
+      soV,
+      soBreakdown,
       instBaseCount,
       instBaseVal,
+      instValLoading,
       instC0,
       instV0,
       instC2,
@@ -1767,6 +1838,16 @@ const DashboardRenderer = (() => {
       instV4,
       hasInstDelta: instC2 > instC0 || l2CmeMap.size > 0 || l4CmeDefense.active
     };
+  }
+
+  function setWaterfallScope(scope) {
+    const next = (scope === 'extravio' || scope === 'patrimonial' || scope === 'total') ? scope : 'total';
+    if (next === waterfallScope) return;
+    waterfallScope = next;
+    if ((waterfallScope === 'total' || waterfallScope === 'patrimonial') && !instLoaded) {
+      ensureInstrumentaisLoaded().catch(() => {});
+    }
+    renderWaterfallPanel();
   }
 
   function renderWaterfallPanel() {
@@ -1781,15 +1862,59 @@ const DashboardRenderer = (() => {
       return;
     }
 
-    const wf = computeWaterfallMetrics();
+    const scope = waterfallScope;
+    const wf = computeWaterfallMetrics(scope);
     const brl = (v) => Number(v || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
     const pctStr = (v, b) => (b > 0 ? ((v / b) * 100).toFixed(2).replace('.', ',') + '%' : '0,00%');
     const fmtDeltaQ = (d) => d === 0 ? '' : `<span class="wf-delta ${d < 0 ? 'neg' : ''}">(${d > 0 ? '+' : ''}${d.toLocaleString('pt-BR')})</span>`;
     const fmtDeltaV = (d) => Math.abs(d) < 0.01 ? '' : `<span class="wf-delta ${d < 0 ? 'neg' : ''}">(${d > 0 ? '+' : ''}${brl(d)})</span>`;
 
-    if ($('dashWaterfallScopeTag')) {
-      $('dashWaterfallScopeTag').textContent =
-        `Regulares MV: ${wf.regBaseCount.toLocaleString('pt-BR')} únicos · ${brl(wf.regBaseVal)}`;
+    const tabsWrap = $('dashWaterfallScopeTabs');
+    if (tabsWrap) {
+      tabsWrap.querySelectorAll('[data-wf-scope]').forEach((btn) => {
+        const active = btn.dataset.wfScope === scope;
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+      });
+    }
+
+    const titleEl = $('dashWaterfallTitle');
+    const tagEl = $('dashWaterfallScopeTag');
+    const instValWarnSuffix = wf.instValLoading ? ' · carregando R$ Inst.' : '';
+    const activeRegIdx = Math.min(3, Math.max(0, activeLayer));
+
+    let colQtyHead = 'Base SESA (Únicos)';
+    let colValHead = 'Valor Comprovado';
+    let colPctHead = '% s/ Base SESA';
+
+    if (scope === 'extravio') {
+      if (titleEl) titleEl.textContent = 'Ponte Executiva SESA — Extravio 897130201';
+      if (tagEl) {
+        tagEl.className = 'pill warn';
+        tagEl.textContent = `Regulares MV: ${wf.regBaseCount.toLocaleString('pt-BR')} únicos · ${brl(wf.regBaseVal)}`;
+      }
+      colQtyHead = 'Extravio (Únicos)';
+      colValHead = 'Valor Recuperado';
+      colPctHead = '% s/ Base Extravio';
+    } else if (scope === 'patrimonial') {
+      if (titleEl) titleEl.textContent = 'Ponte Executiva SESA — Patrimonial Ativo (Risco Novo Extravio)';
+      if (tagEl) {
+        tagEl.className = 'pill sesa-pat';
+        const patTotQ = wf.regBaseCount + wf.instBaseCount;
+        const patTotV = wf.regBaseVal + wf.instBaseVal;
+        tagEl.textContent = `Patrimonial SESA: ${patTotQ.toLocaleString('pt-BR')} únicos · ${brl(patTotV)}${instValWarnSuffix}`;
+      }
+      colQtyHead = 'Patrimonial (Únicos)';
+      colValHead = 'Valor Comprovado';
+      colPctHead = '% s/ Patrimonial';
+    } else {
+      if (titleEl) titleEl.textContent = 'Ponte Executiva SESA — Base SESA Total';
+      if (tagEl) {
+        tagEl.className = 'pill ok';
+        const totQ = wf.regBaseCount + wf.soBaseCount + wf.instBaseCount;
+        const totV = wf.regBaseVal + wf.soBaseVal + wf.instBaseVal;
+        tagEl.textContent = `Base SESA Total: ${totQ.toLocaleString('pt-BR')} únicos · ${brl(totV)}${instValWarnSuffix}`;
+      }
     }
 
     const stepNames = [
@@ -1813,21 +1938,53 @@ const DashboardRenderer = (() => {
       </tr>`);
     }
 
-    const openQ = Math.max(0, wf.regBaseCount - wf.regC[3]);
-    const openV = Math.max(0, wf.regBaseVal - wf.regV[3]);
-    rowsHtml.push(`<tr class="wf-row-open">
-      <td>Saldo em Aberto (Regulares MV pós-C3)</td>
-      <td class="num">${openQ.toLocaleString('pt-BR')}</td>
-      <td class="num">${brl(openV)}</td>
-      <td class="num">${pctStr(openV, wf.regBaseVal)}</td>
-    </tr>`);
+    if (scope === 'patrimonial') {
+      const riskQ = Math.max(0, wf.regBaseCount - wf.regC[activeRegIdx]);
+      const riskV = Math.max(0, wf.regBaseVal - wf.regV[activeRegIdx]);
+      rowsHtml.push(`<tr class="wf-row-open is-clickable" data-wf-jump-sesa="P" title="Filtrar Patrimonial SESA + Pendentes no ScanDisk">
+        <td><strong>Saldo em Risco de Novo Extravio (Regulares MV — C${activeRegIdx})</strong><span class="wf-subnote tv-hide">Clique para filtrar Patrimonial SESA + Pendentes no ScanDisk</span></td>
+        <td class="num"><strong>${riskQ.toLocaleString('pt-BR')}</strong></td>
+        <td class="num"><strong>${brl(riskV)}</strong></td>
+        <td class="num"><strong>${pctStr(riskV, wf.regBaseVal)}</strong></td>
+      </tr>`);
+    } else {
+      const openQ = Math.max(0, wf.regBaseCount - wf.regC[3]);
+      const openV = Math.max(0, wf.regBaseVal - wf.regV[3]);
+      rowsHtml.push(`<tr class="wf-row-open">
+        <td>Saldo em Aberto (Regulares MV pós-C3)</td>
+        <td class="num">${openQ.toLocaleString('pt-BR')}</td>
+        <td class="num">${brl(openV)}</td>
+        <td class="num">${pctStr(openV, wf.regBaseVal)}</td>
+      </tr>`);
+    }
 
-    if (wf.hasInstDelta) {
+    if (scope === 'total' && wf.soBaseCount > 0) {
+      const soResQ = wf.soC[activeRegIdx];
+      const soResV = wf.soV[activeRegIdx];
+      const soPendQ = Math.max(0, wf.soBaseCount - soResQ);
+      const soPendV = Math.max(0, wf.soBaseVal - soResV);
+      const bd = wf.soBreakdown;
+      const compTxt = `${bd.regCnt} Reg. · ${bd.softCnt} Soft. · ${bd.instCnt} Inst. | ${bd.extCnt} Ext. · ${bd.patCnt} Pat.`;
+      rowsHtml.push(`<tr class="wf-row-sesa-only is-clickable" data-wf-jump-sesa="sesa_only" title="Filtrar Só na SESA + Pendentes no ScanDisk">
+        <td><strong>Só na SESA (${wf.soBaseCount.toLocaleString('pt-BR')} bens)</strong> — localizados vs. pendentes<span class="wf-subnote">${safe(compTxt)}<span class="tv-hide"> · Clique para auditar pendentes</span></span></td>
+        <td class="num">${soResQ.toLocaleString('pt-BR')} / ${wf.soBaseCount.toLocaleString('pt-BR')}<span class="wf-subnote">Pend.: ${soPendQ.toLocaleString('pt-BR')}</span></td>
+        <td class="num">${brl(soResV)}<span class="wf-subnote">Pend.: ${brl(soPendV)}</span></td>
+        <td class="num">${pctStr(soResV, wf.soBaseVal)}<span class="wf-subnote">Pend.: ${pctStr(soPendV, wf.soBaseVal)}</span></td>
+      </tr>`);
+    }
+
+    const showInstBlock = scope === 'extravio' ? wf.hasInstDelta : (wf.hasInstDelta || wf.instBaseCount > 0);
+    if (showInstBlock) {
       const instLoadWarn = instSorted.length === 0 ? ' (carregando valores R$...)' : '';
       const dInstQ = wf.instC2 - wf.instC0;
       const dInstV = wf.instV2 - wf.instV0;
+      const instNomLbl = scope === 'extravio'
+        ? '+ Instrumentais CME Nominais (P1 + P2 + Onda 3 — confirmados pelos gestores)'
+        : (scope === 'patrimonial'
+          ? '+ Instrumentais CME Nominais — Patrimonial (P1 + P2 + Onda 3)'
+          : '+ Instrumentais CME Nominais (P1 + P2 + Onda 3 — Patrimonial + Extravio)');
       rowsHtml.push(`<tr class="wf-row-sub">
-        <td>+ Instrumentais CME Nominais (P1 + P2 + Onda 3 — confirmados pelos gestores)${safe(instLoadWarn)}</td>
+        <td>${safe(instNomLbl)}${safe(instLoadWarn)}</td>
         <td class="num">${wf.instC2.toLocaleString('pt-BR')} ${fmtDeltaQ(dInstQ)}</td>
         <td class="num">${brl(wf.instV2)} ${fmtDeltaV(dInstV)}</td>
         <td class="num">${pctStr(wf.instV2, wf.instBaseVal)}</td>
@@ -1836,9 +1993,12 @@ const DashboardRenderer = (() => {
       if (l4CmeDefense.active) {
         const dL4Q = wf.instC4 - wf.instC2;
         const dL4V = wf.instV4 - wf.instV2;
+        const scopeTagInst = scope === 'patrimonial'
+          ? 'Patrimonial · '
+          : (scope === 'total' ? 'Patrimonial + Extravio · ' : '');
         const instDefLbl = l4CmeDefense.mode === 'aceito'
-          ? '+ Instrumentais CME — Aceito SESA (< 80 VRTE + Coletivo)'
-          : '+ Instrumentais CME — Defesa SESA (Projetado · < 80 VRTE + Coletivo)';
+          ? `+ Instrumentais CME — Aceito SESA (${scopeTagInst}< 80 VRTE + Coletivo)`
+          : `+ Instrumentais CME — Defesa SESA (Projetado · ${scopeTagInst}< 80 VRTE + Coletivo)`;
         rowsHtml.push(`<tr class="wf-row-defesa ${activeLayer === 4 ? 'active' : ''}" data-wf-layer="4">
           <td>${safe(instDefLbl)}${safe(instLoadWarn)}</td>
           <td class="num">${wf.instC4.toLocaleString('pt-BR')} ${fmtDeltaQ(dL4Q)}</td>
@@ -1847,36 +2007,66 @@ const DashboardRenderer = (() => {
         </tr>`);
       }
 
-      const globalBaseV = wf.regBaseVal + wf.instBaseVal;
-      const activeRegIdx = Math.min(3, Math.max(0, activeLayer));
       const instActiveQ = activeLayer >= 4 && l4CmeDefense.active
         ? wf.instC4
         : (activeLayer >= 2 ? wf.instC2 : wf.instC0);
       const instActiveV = activeLayer >= 4 && l4CmeDefense.active
         ? wf.instV4
         : (activeLayer >= 2 ? wf.instV2 : wf.instV0);
-      const globalRecQ = wf.regC[activeRegIdx] + instActiveQ;
-      const globalRecV = wf.regV[activeRegIdx] + instActiveV;
       const globalC = activeLayer >= 4 && l4CmeDefense.active ? 4 : activeRegIdx;
-      rowsHtml.push(`<tr class="wf-row-global">
-        <td>Subtotal Global Extravio SESA (Regulares C${activeRegIdx} + Instrumentais CME C${globalC})</td>
-        <td class="num">${globalRecQ.toLocaleString('pt-BR')} / ${(wf.regBaseCount + wf.instBaseCount).toLocaleString('pt-BR')}</td>
-        <td class="num">${brl(globalRecV)}</td>
-        <td class="num">${pctStr(globalRecV, globalBaseV)}</td>
-      </tr>`);
+
+      if (scope === 'extravio') {
+        const globalBaseV = wf.regBaseVal + wf.instBaseVal;
+        const globalRecQ = wf.regC[activeRegIdx] + instActiveQ;
+        const globalRecV = wf.regV[activeRegIdx] + instActiveV;
+        rowsHtml.push(`<tr class="wf-row-global">
+          <td>Subtotal Global Extravio SESA (Regulares C${activeRegIdx} + Instrumentais CME C${globalC})</td>
+          <td class="num">${globalRecQ.toLocaleString('pt-BR')} / ${(wf.regBaseCount + wf.instBaseCount).toLocaleString('pt-BR')}</td>
+          <td class="num">${brl(globalRecV)}</td>
+          <td class="num">${pctStr(globalRecV, globalBaseV)}</td>
+        </tr>`);
+      } else if (scope === 'patrimonial') {
+        const globalBaseQ = wf.regBaseCount + wf.instBaseCount;
+        const globalBaseV = wf.regBaseVal + wf.instBaseVal;
+        const globalRecQ = wf.regC[activeRegIdx] + instActiveQ;
+        const globalRecV = wf.regV[activeRegIdx] + instActiveV;
+        const globalRiskQ = Math.max(0, globalBaseQ - globalRecQ);
+        const globalRiskV = Math.max(0, globalBaseV - globalRecV);
+        rowsHtml.push(`<tr class="wf-row-global">
+          <td>Subtotal Global Patrimonial Ativo (Regulares C${activeRegIdx} + Instrumentais CME C${globalC})</td>
+          <td class="num">${globalRecQ.toLocaleString('pt-BR')} / ${globalBaseQ.toLocaleString('pt-BR')}<span class="wf-subnote" style="color:#991b1b">Risco: ${globalRiskQ.toLocaleString('pt-BR')}</span></td>
+          <td class="num">${brl(globalRecV)}<span class="wf-subnote" style="color:#991b1b">Em risco: ${brl(globalRiskV)}</span></td>
+          <td class="num">${pctStr(globalRecV, globalBaseV)}</td>
+        </tr>`);
+      } else {
+        const globalBaseQ = wf.regBaseCount + wf.soBaseCount + wf.instBaseCount;
+        const globalBaseV = wf.regBaseVal + wf.soBaseVal + wf.instBaseVal;
+        const globalRecQ = wf.regC[activeRegIdx] + wf.soC[activeRegIdx] + instActiveQ;
+        const globalRecV = wf.regV[activeRegIdx] + wf.soV[activeRegIdx] + instActiveV;
+        rowsHtml.push(`<tr class="wf-row-global">
+          <td>Subtotal Global Base SESA (Regulares C${activeRegIdx} + Só na SESA + Instrumentais CME C${globalC})</td>
+          <td class="num">${globalRecQ.toLocaleString('pt-BR')} / ${globalBaseQ.toLocaleString('pt-BR')}</td>
+          <td class="num">${brl(globalRecV)}</td>
+          <td class="num">${pctStr(globalRecV, globalBaseV)}</td>
+        </tr>`);
+      }
     }
+
+    const footnoteHtml = (scope === 'patrimonial' && wf.soBreakdown.patCnt > 0)
+      ? `<p class="wf-footnote">Nota: existem ainda <strong>${wf.soBreakdown.patCnt.toLocaleString('pt-BR')} bens Patrimoniais (${brl(wf.soBreakdown.patVal)})</strong> exclusivos da base <em>Só na SESA</em>, consolidados na visão <strong>Base SESA Total</strong> (17.884 únicos).</p>`
+      : '';
 
     body.innerHTML = `<table class="waterfall-table">
       <thead>
         <tr>
           <th>Camada / Segmento SESA</th>
-          <th class="num">Extravio (Únicos)</th>
-          <th class="num">Valor Recuperado</th>
-          <th class="num">% s/ Base Extravio</th>
+          <th class="num">${safe(colQtyHead)}</th>
+          <th class="num">${safe(colValHead)}</th>
+          <th class="num">${safe(colPctHead)}</th>
         </tr>
       </thead>
       <tbody>${rowsHtml.join('')}</tbody>
-    </table>`;
+    </table>${footnoteHtml}`;
     card.classList.remove('hidden');
   }
 
@@ -2081,8 +2271,15 @@ const DashboardRenderer = (() => {
       if (isLocated) entry.found = true;
     }
 
-    let patBase = 0, patFound = 0;
-    patMap.forEach((e) => { patBase++; if (e.found) patFound++; });
+    let patBase = 0, patFound = 0, patValBase = 0, patValFound = 0;
+    patMap.forEach((e) => {
+      patBase++;
+      patValBase += e.val;
+      if (e.found) {
+        patFound++;
+        patValFound += e.val;
+      }
+    });
 
     let extBase = 0, extFound = 0, extValBase = 0, extValFound = 0;
     extMap.forEach((e) => {
@@ -2094,32 +2291,76 @@ const DashboardRenderer = (() => {
       }
     });
 
-    const sesaOnlyBase = SESA_ONLY.length || Number(CATALOG_META?.sesaOnlyTotal || 309);
-    let sesaOnlyFound = 0;
+    const soMap = new Map();
     if (SESA_ONLY.length > 0) {
       for (const a of SESA_ONLY) {
-        if (isSesaOnlyFound(String(a.CODIGO), activeLayer)) sesaOnlyFound++;
+        const key = getSesaDedupKey(a);
+        let entry = soMap.get(key);
+        if (!entry) {
+          entry = { val: Number(a.VALOR_BRUTO || 0) || 0, found: false };
+          soMap.set(key, entry);
+        }
+        if (isSesaOnlyFound(String(a.CODIGO), activeLayer)) entry.found = true;
       }
+    }
+
+    let sesaOnlyBase = 0, sesaOnlyFound = 0, soValBase = 0, soValFound = 0;
+    if (soMap.size > 0) {
+      soMap.forEach((e) => {
+        sesaOnlyBase++;
+        soValBase += e.val;
+        if (e.found) {
+          sesaOnlyFound++;
+          soValFound += e.val;
+        }
+      });
     } else {
+      sesaOnlyBase = Number(CATALOG_META?.sesaOnlyTotal || 309);
       sesaOnlyFound = sesaOnlyFoundSet.size;
     }
-    const extPct = extBase > 0 ? Math.round((extFound / extBase) * 1000) / 10 : 0;
+
+    const patPend = Math.max(0, patBase - patFound);
+    const patValPend = Math.max(0, patValBase - patValFound);
+    const extPend = Math.max(0, extBase - extFound);
+    const extValPend = Math.max(0, extValBase - extValFound);
+    const soPend = Math.max(0, sesaOnlyBase - sesaOnlyFound);
+    const soValPend = Math.max(0, soValBase - soValFound);
+    const mvOnlyPend = Math.max(0, mvOnlyBase - mvOnlyFound);
+
+    const totalSesaBase = patBase + extBase + sesaOnlyBase;
+    const totalSesaFound = patFound + extFound + sesaOnlyFound;
+    const totalSesaValBase = patValBase + extValBase + soValBase;
+    const totalSesaValFound = patValFound + extValFound + soValFound;
+    const totalSesaPct = totalSesaBase > 0 ? Math.round((totalSesaFound / totalSesaBase) * 1000) / 10 : 0;
+    const totalSesaValPct = totalSesaValBase > 0 ? ((totalSesaValFound / totalSesaValBase) * 100).toFixed(1).replace('.', ',') : '0,0';
 
     const brl = (v) => Number(v || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
-    $('dashSesaExtPct').textContent = `${extPct.toLocaleString('pt-BR')}%`;
-    $('dashSesaExtFill').style.width = `${Math.min(100, Math.max(0, extPct))}%`;
+    if ($('dashSesaThermoTitle')) {
+      $('dashSesaThermoTitle').textContent = includeInstrumentais
+        ? `Conciliação Base SESA Total (${totalSesaBase.toLocaleString('pt-BR')} · c/ Inst.)`
+        : 'Conciliação Base SESA Total (Regulares + Só SESA)';
+    }
+    $('dashSesaExtPct').textContent = `${totalSesaPct.toLocaleString('pt-BR')}%`;
+    $('dashSesaExtFill').style.width = `${Math.min(100, Math.max(0, totalSesaPct))}%`;
     const layerTag = activeLayer > 0 ? ` · Camada ${activeLayer}` : '';
     $('dashSesaExtHeadline').textContent =
-      `Extravio recuperado: ${extFound.toLocaleString('pt-BR')} / ${extBase.toLocaleString('pt-BR')} (${brl(extValFound)} de ${brl(extValBase)})${layerTag}`;
+      `Base SESA comprovada: ${totalSesaFound.toLocaleString('pt-BR')} / ${totalSesaBase.toLocaleString('pt-BR')} (${brl(totalSesaValFound)} de ${brl(totalSesaValBase)} · ${totalSesaValPct}% fin.)${layerTag}`;
 
     $('dashQPat').textContent = `${patFound.toLocaleString('pt-BR')} / ${patBase.toLocaleString('pt-BR')}`;
-    $('dashQPatSub').textContent = `${(patBase - patFound).toLocaleString('pt-BR')} pendentes`;
+    $('dashQPatSub').innerHTML = `${safe(brl(patValFound))} comprovados` + (
+      patPend > 0
+        ? `<span class="sesa-risk-val">Risco Extravio: ${patPend.toLocaleString('pt-BR')} (${safe(brl(patValPend))})</span>`
+        : `<span style="display:block;color:#166534;font-weight:700;margin-top:2px">0 em risco de Extravio</span>`
+    );
+
     $('dashQExt').textContent = `${extFound.toLocaleString('pt-BR')} / ${extBase.toLocaleString('pt-BR')}`;
-    $('dashQExtSub').textContent = `${brl(extValFound)} recuperados`;
+    $('dashQExtSub').innerHTML = `${safe(brl(extValFound))} recuperados<span class="sesa-open-val">Em aberto: ${extPend.toLocaleString('pt-BR')} (${safe(brl(extValPend))})</span>`;
+
     $('dashQMv').textContent = `${mvOnlyFound.toLocaleString('pt-BR')} / ${mvOnlyBase.toLocaleString('pt-BR')}`;
-    $('dashQMvSub').textContent = `${(mvOnlyBase - mvOnlyFound).toLocaleString('pt-BR')} pendentes`;
+    $('dashQMvSub').textContent = `${mvOnlyPend.toLocaleString('pt-BR')} pendentes · sem impacto SESA`;
+
     $('dashQSesaOnly').textContent = `${sesaOnlyFound.toLocaleString('pt-BR')} / ${sesaOnlyBase.toLocaleString('pt-BR')}`;
-    $('dashQSesaOnlySub').textContent = `${Math.max(0, sesaOnlyBase - sesaOnlyFound).toLocaleString('pt-BR')} pendentes`;
+    $('dashQSesaOnlySub').innerHTML = `${safe(brl(soValFound))} localizados<span class="sesa-only-pend">Pendentes: ${soPend.toLocaleString('pt-BR')} (${safe(brl(soValPend))})</span>`;
   }
 
   function renderAll() {
@@ -2687,6 +2928,10 @@ const DashboardRenderer = (() => {
       const sst = getSesaOnlyStatus(String(a.CODIGO), activeLayer);
       if (sst === 'conciliado_sp') cntConcSp++;
       else if (sst === 'justif_aceita') cntJustifAcc++;
+      else if (sesaFilter === 'sesa_only') {
+        if (sst === 'sesa_only_pend') cntPending++;
+        else if (sst === 'sesa_only' || sst === 'saneado_c1') cntFound++;
+      }
     }
 
     const sesaOnlyLocCount = sectorSesaOnly.filter((a) => isSesaOnlyFound(String(a.CODIGO), activeLayer)).length;
@@ -2867,6 +3112,32 @@ const DashboardRenderer = (() => {
     }
   }
 
+  function getDashboardSesaBadgeInfo(item, effStatus) {
+    if (item?._source === 'sesa_only') {
+      const resolved = effStatus !== 'sesa_only_pend';
+      if (item.SESA_STATUS === 'P') {
+        return resolved
+          ? { text: 'SESA Patrimonial — Confirmado', cls: 'sesa-pat' }
+          : { text: 'SESA Patrimonial — Risco de Extravio', cls: 'sesa-risk' };
+      }
+      return resolved
+        ? { text: 'SESA Extravio — Recuperado!', cls: 'sesa-ext' }
+        : { text: 'SESA Extravio — Pendente', cls: 'sesa-ext-pend' };
+    }
+    const resolved = isResolvedStatus(effStatus);
+    if (item?.SESA_STATUS === 'C') {
+      return resolved
+        ? { text: 'SESA Extravio — Recuperado!', cls: 'sesa-ext' }
+        : { text: 'SESA Extravio — Pendente', cls: 'sesa-ext-pend' };
+    }
+    if (item?.SESA_STATUS === 'P') {
+      return resolved
+        ? { text: 'SESA Patrimonial — Confirmado', cls: 'sesa-pat' }
+        : { text: 'SESA Patrimonial — Risco de Extravio', cls: 'sesa-risk' };
+    }
+    return { text: 'Só no MV', cls: 'sesa-mv' };
+  }
+
   function showAssetDetailByCodigo(codStr, scrollIntoView = false) {
     const item = catalogSorted.find((a) => String(a.CODIGO) === String(codStr)) ||
       instSorted.find((a) => String(a.CODIGO) === String(codStr)) ||
@@ -2894,6 +3165,7 @@ const DashboardRenderer = (() => {
         </div>${renderDetailPostAuditHtml(String(item.CODIGO), true)}`;
     } else if (item._source === 'sesa_only') {
       const sst = getSesaOnlyStatus(String(item.CODIGO), activeLayer);
+      const sb = getDashboardSesaBadgeInfo(item, sst);
       const isLoc = isSesaOnlyPhysicallyFound(String(item.CODIGO));
       const valStr = formatBrl(item.VALOR_BRUTO);
       box.innerHTML = `
@@ -2901,6 +3173,8 @@ const DashboardRenderer = (() => {
           <div>
             <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:5px">
               <span class="pill ${getStatusPillClass(sst)}">${safe(getStatusText(sst))}</span>
+              <span class="pill ${sb.cls}">${safe(sb.text)}</span>
+              ${item.CATEGORIA_INVENTARIO === 'INSTRUMENTAL' ? '<span class="pill info">Instrumental</span>' : ''}
             </div>
             <strong>${safe(item.BEM)}</strong>
             <small>Nº PATRIMÔNIO SESA: ${safe(item.PLAQUETA)} · CÓDIGO: ${safe(item.CODIGO)}</small>
@@ -2911,7 +3185,7 @@ const DashboardRenderer = (() => {
     } else {
       const st = getItemStatus(String(item.CODIGO), item._source === 'inst');
       const physSt = getPhysicalStatus(String(item.CODIGO), item._source === 'inst');
-      const sb = getSesaBadgeInfo(item);
+      const sb = getDashboardSesaBadgeInfo(item, st);
       const sesaPatFull = item.SESA_PAT || (/^\d{12}$/.test(item.PLAQUETA) ? `11${item.PLAQUETA}` : '');
       const valStr = formatBrl(item.VALOR_BRUTO);
       const isPhysLoc = physSt === 'found' || physSt === 'divergent';
@@ -3077,6 +3351,19 @@ const DashboardRenderer = (() => {
     renderCanvas();
   }
 
+  function jumpToSesaFilter(targetSesa, targetStatus = 'pending') {
+    selectedSector = '';
+    sesaFilter = targetSesa || 'all';
+    statusFilter = targetStatus || 'pending';
+    renderSectors();
+    renderCanvas();
+    const matrixCard = $('scandiskTitle')?.closest ? $('scandiskTitle').closest('.dash-subcard') : null;
+    const scrollTarget = matrixCard || $('scandiskWrap');
+    if (scrollTarget && typeof scrollTarget.scrollIntoView === 'function') {
+      scrollTarget.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  }
+
   function clearSectorFilter() {
     selectedSector = '';
     renderSectors();
@@ -3163,6 +3450,11 @@ const DashboardRenderer = (() => {
     getJustifCategoryForRow,
     setActiveLayer,
     getActiveLayer: () => activeLayer,
+    setWaterfallScope,
+    getWaterfallScope: () => waterfallScope,
+    computeWaterfallMetrics,
+    getDashboardSesaBadgeInfo,
+    showAssetDetailByCodigo,
     registerPostExportColumns,
     renderCanvas,
     handleCanvasTap,
@@ -3174,6 +3466,7 @@ const DashboardRenderer = (() => {
     setSectorSort,
     setSectorSearch,
     setStatusFilter,
+    jumpToSesaFilter,
     clearSectorFilter,
     toggleTvMode,
     exitTvMode,
@@ -3584,6 +3877,8 @@ const DashboardExporter = (() => {
     if (filters?.status !== 'notag' && filters?.status !== 'notag_absorbed') {
       if (summary.extravioRows > 0) {
         out = `${basePart} (${summary.extravioUnique.toLocaleString('pt-BR')} Extravio 897130201 · ${formatMoneyBr(summary.extravioValorBruto)})`;
+      } else if (filters?.sesa === 'P' && filters?.status === 'pending' && summary.totalValorBruto > 0) {
+        out = `${basePart} (${summary.totalUniqueSesa.toLocaleString('pt-BR')} Patrimonial SESA em risco de Extravio · ${formatMoneyBr(summary.totalValorBruto)})`;
       } else if (summary.totalValorBruto > 0) {
         out = `${basePart} (Valor SESA: ${formatMoneyBr(summary.totalValorBruto)})`;
       }
@@ -3701,8 +3996,10 @@ const DashboardExporter = (() => {
   function syncPresetButtons(filters) {
     const isPendingPreset = filters.status === 'pending' && filters.sesa === 'all';
     const isExtPreset = filters.status === 'pending' && filters.sesa === 'C';
+    const isPatRiskPreset = filters.status === 'pending' && filters.sesa === 'P';
     const btnPending = $('btnExpPresetPending');
     const btnExt = $('btnExpPresetExtravio');
+    const btnPatRisk = $('btnExpPresetPatRisk');
     if (btnPending) {
       btnPending.classList.toggle('active', isPendingPreset);
       btnPending.setAttribute('aria-pressed', isPendingPreset ? 'true' : 'false');
@@ -3710,6 +4007,10 @@ const DashboardExporter = (() => {
     if (btnExt) {
       btnExt.classList.toggle('active', isExtPreset);
       btnExt.setAttribute('aria-pressed', isExtPreset ? 'true' : 'false');
+    }
+    if (btnPatRisk) {
+      btnPatRisk.classList.toggle('active', isPatRiskPreset);
+      btnPatRisk.setAttribute('aria-pressed', isPatRiskPreset ? 'true' : 'false');
     }
   }
 
@@ -3760,7 +4061,11 @@ const DashboardExporter = (() => {
         parts.push(`Extravio 897130201: ${summary.extravioUnique.toLocaleString('pt-BR')} único(s) · ${formatMoneyBr(summary.extravioValorBruto)}`);
       }
       if (summary.totalValorBruto > 0 && summary.totalValorBruto !== summary.extravioValorBruto) {
-        parts.push(`Total SESA (dedup.): ${formatMoneyBr(summary.totalValorBruto)}`);
+        if (filters.sesa === 'P' && filters.status === 'pending') {
+          parts.push(`Patrimonial SESA em risco de Extravio: ${summary.totalUniqueSesa.toLocaleString('pt-BR')} único(s) · ${formatMoneyBr(summary.totalValorBruto)}`);
+        } else {
+          parts.push(`Total SESA (dedup.): ${formatMoneyBr(summary.totalValorBruto)}`);
+        }
       }
       if (!parts.length) {
         parts.push(filters.sesa === 'N' ? 'Itens exclusivos do MV (sem vínculo SESA)' : 'Sem valor SESA cadastrado');
@@ -3892,6 +4197,11 @@ const DashboardExporter = (() => {
       const alreadyActive = cur.status === 'pending' && cur.sesa === 'C';
       $('expStatus').value = alreadyActive ? 'all' : 'pending';
       $('expSesa').value = alreadyActive ? 'all' : 'C';
+    } else if (preset === 'pat_risk') {
+      const alreadyActive = cur.status === 'pending' && cur.sesa === 'P';
+      $('expStatus').value = alreadyActive ? 'all' : 'pending';
+      $('expSesa').value = alreadyActive ? 'all' : 'P';
+      if (!alreadyActive && $('expSort')) $('expSort').value = 'value_desc';
     }
 
     const nextFilters = readFilters();
@@ -3971,6 +4281,7 @@ const DashboardExporter = (() => {
 
     $('btnExpPresetPending').onclick = () => applyPreset('pending');
     $('btnExpPresetExtravio').onclick = () => applyPreset('extravio');
+    if ($('btnExpPresetPatRisk')) $('btnExpPresetPatRisk').onclick = () => applyPreset('pat_risk');
     $('expSector').onchange = () => onScopeOrFilterChange(false);
     $('expStatus').onchange = () => onScopeOrFilterChange(true);
     $('expSesa').onchange = () => onScopeOrFilterChange(true);
@@ -7753,14 +8064,30 @@ if ($('dashLayerBar')) {
     DashboardRenderer.setActiveLayer(Number(btn.dataset.layer));
   });
 }
+if ($('dashWaterfallScopeTabs')) {
+  $('dashWaterfallScopeTabs').addEventListener('click', (e) => {
+    const targetEl = e?.target?.nodeType === 3 ? e.target.parentElement : e?.target;
+    const btn = targetEl?.closest ? targetEl.closest('[data-wf-scope]') : null;
+    if (!btn) return;
+    DashboardRenderer.setWaterfallScope(btn.dataset.wfScope);
+  });
+}
 if ($('dashWaterfallBody')) {
   $('dashWaterfallBody').addEventListener('click', (e) => {
     const targetEl = e?.target?.nodeType === 3 ? e.target.parentElement : e?.target;
+    const jumpRow = targetEl?.closest ? targetEl.closest('[data-wf-jump-sesa]') : null;
+    if (jumpRow) {
+      DashboardRenderer.jumpToSesaFilter(jumpRow.dataset.wfJumpSesa, 'pending');
+      return;
+    }
     const row = targetEl?.closest ? targetEl.closest('[data-wf-layer]') : null;
     if (!row) return;
     DashboardRenderer.setActiveLayer(Number(row.dataset.wfLayer));
   });
 }
+document.querySelectorAll('[data-sesa-jump]').forEach((btn) => {
+  btn.onclick = () => DashboardRenderer.jumpToSesaFilter(btn.dataset.sesaJump, 'pending');
+});
 $('dashToggleInst').onchange = (e) => DashboardRenderer.toggleIncludeInstrumentais(e.target.checked);
 if ($('btnOpenInstFromL4')) {
   $('btnOpenInstFromL4').onclick = () => {
